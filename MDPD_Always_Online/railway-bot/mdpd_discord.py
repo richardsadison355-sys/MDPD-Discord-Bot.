@@ -665,12 +665,14 @@ class Control(commands.Bot):
             actor=await g.fetch_member(i.user.id)
             if actor.bot or actor.pending:raise RuntimeError("Server membership must be complete.")
             if allow_administrator and actor.guild_permissions.administrator:return actor
-            data=await self.binding_data()
-            ids={str(r.id) for r in actor.roles if not r.managed and not r.is_default() and not generated_name(r.name)}
-            level=max((RANKS[r["rank"]] for r in data["roles"] if r.get("id") in ids and r.get("rank") in RANKS),default=-1)
+            roles=await g.fetch_roles()
+            captain=next((r for r in roles if r.id==1577444651990777916 and not r.managed and not r.is_default()),None)
+            if captain is None:raise RuntimeError("Captain role is missing.")
+            ids={r.id for r in actor.roles}
+            permitted=any(r.id in ids and not r.managed and not r.is_default() and r>=captain for r in roles)
         except (discord.HTTPException,RuntimeError,KeyError,TypeError,ValueError):
             raise RuntimeError("Unable to verify your department rank. Try again later.") from None
-        if actor.bot or actor.pending or level<RANKS["Captain"]:raise RuntimeError("Captain+ or Discord Administrator is required." if allow_administrator else "Captain or higher is required to use this command.")
+        if not permitted:raise RuntimeError("Captain+ or Discord Administrator is required." if allow_administrator else "Captain or higher is required to use this command.")
         return actor
     def moderation_guard(self,i,permission,user=None,role=None,captain_actor=None):
         g=self.guild();actor=captain_actor or i.user
