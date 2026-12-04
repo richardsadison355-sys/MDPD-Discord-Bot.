@@ -71,13 +71,14 @@ class Control(commands.Bot):
     async def start_web(self):
         self.portal_http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         app=web.Application(client_max_size=8192,middlewares=[self.security])
-        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.post("/login",self.login),web.post("/admin",self.action)])
+        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.post("/login",self.dashboard_login),web.post("/admin",self.action)])
         self.runner=web.AppRunner(app,access_log=None);await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
         LOG.info("Control center HTTP listener started")
     async def setup_hook(self):
         try:
-            await self.tree.sync(guild=self.ref)
+            registered=await self.tree.sync(guild=self.ref)
+            LOG.info("Registered %d guild slash commands",len(registered))
         except discord.HTTPException as exc:
             self.last="Command registration failed: HTTP "+str(exc.status)
             LOG.warning("%s",self.last)
@@ -217,7 +218,7 @@ class Control(commands.Bot):
             body+="<section class='card'><h2>Administrator sign in</h2><p>Run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
         body+="<section class='card'><h2>Command directory</h2>"+''.join("<div class='cmd'><div><code>/"+n+"</code><div class='muted'>"+escape(d)+"</div></div><span class='tag'>"+a+"</span></div>" for n,a,d in COMMANDS)+"</section><section class='card'><h2>Link your personnel account</h2><p>Run <code>/mdpd-link</code>, sign into the personnel portal and enter your private verification code.</p><a class='btn' href='"+PORTAL+"/discord-link'>Link account</a></section>"
         return response(body)
-    async def login(self,request):
+    async def dashboard_login(self,request):
         self.clean()
         if len(self.attempts)>=30:return response("<h1>Try again in one minute</h1>",429)
         self.attempts.append(time.monotonic())
@@ -304,6 +305,7 @@ if __name__=="__main__":
         os.environ.setdefault("DISCORD_GUILD_ID","123456789012345678")
         instance=Control()
         assert instance.http is not None and instance.portal_http is None
+        assert Control.login is commands.Bot.login
         assert len(instance.tree.get_commands(guild=instance.ref))==len(COMMANDS)
         print("Bot self-test passed")
     else:
