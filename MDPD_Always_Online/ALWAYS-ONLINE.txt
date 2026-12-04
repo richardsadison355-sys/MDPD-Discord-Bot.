@@ -1,0 +1,8 @@
+MDPD ALWAYS-ONLINE SETUP
+1. Keep your website service and database unchanged. Install and deploy the website bridge using the desktop app if not already installed.
+2. Create a separate Railway service from a private GitHub repository containing the CONTENTS of railway-bot/ (Dockerfile, railway.toml, mdpd_discord.py, requirements.txt and ignore files). Alternatively use Railway CLI from railway-bot/ after linking to a NEW bot service, not the website.
+3. In the new bot service Variables, set DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, DISCORD_ADMIN_ROLE_ID and MDPD_DISCORD_SYNC_SECRET. Match the website secret exactly. Do not commit these values. Do not set MDPD_LOCAL_CONTROL=1 on Railway.
+4. Stop the local bot before deploying the cloud service. Deploy one replica only. Use no public domain, HTTP health check, or persistent volume for the bot. Disable Serverless/sleep if enabled. Verify the restart policy is Always where supported by your plan. Railway may impose plan, usage, or restart limits.
+5. Logs should show Bot connected. In Discord run /setup, /mdpd-status and /mdpd-sync. Personnel use /mdpd-link and finish verification on the website. Sync repeats every 60 seconds while online.
+6. Close the setup application and turn off your PC. The separate cloud bot keeps running while Railway service is healthy and funded. To stop it, stop/remove its cloud deployment; the local Stop Bot button controls only a local process.
+No live deployment performed. No token or secret included. Discord permissions and live website bridge still required. Do not deploy over the existing website service.
