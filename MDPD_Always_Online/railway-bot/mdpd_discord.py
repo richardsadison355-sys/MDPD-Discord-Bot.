@@ -38,6 +38,13 @@ def save_settings(d):
     SETTINGS_PATH.parent.mkdir(parents=True,exist_ok=True)
     tmp=SETTINGS_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(d));tmp.replace(SETTINGS_PATH)
+SESSION_AGE=30*24*3600
+SESSION_PATH=Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH","/tmp"))/"mdpd-sessions.json"
+def load_sessions():
+    try:
+        d=json.loads(SESSION_PATH.read_text())
+        return {k:tuple(v) for k,v in d.items() if isinstance(v,list) and len(v)==3 and isinstance(v[1],(int,float)) and v[1]>time.time()}
+    except (OSError,ValueError,TypeError,AttributeError):return {}
 def digest(v):return hashlib.sha256(v.encode()).hexdigest()
 def generated_name(name):return name in {PREFIX+rank for rank in RANKS}
 def rank_name(name):
@@ -89,7 +96,7 @@ class Control(commands.Bot):
         super().__init__(command_prefix="!",intents=intents,help_command=None,allowed_mentions=discord.AllowedMentions.none())
         self.guild_id=int(os.getenv("DISCORD_GUILD_ID","0") or "0");self.admin_id=int(os.getenv("DISCORD_ADMIN_ROLE_ID","0") or "0")
         self.ref=discord.Object(id=self.guild_id);self.settings=load_settings()
-        self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[];self.oauth_flows={}
+        self.lock=asyncio.Lock();self.codes={};self.sessions=load_sessions();self.attempts=[];self.oauth_flows={}
         self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
         self.install_commands()
         self.custom=self.settings.get('custom',{})
@@ -252,8 +259,11 @@ class Control(commands.Bot):
     def clean(self):
         now=time.monotonic()
         self.codes={k:v for k,v in self.codes.items() if v[1]>now}
-        self.sessions={k:v for k,v in self.sessions.items() if v[1]>now}
+        self.sessions={k:v for k,v in self.sessions.items() if v[1]>time.time()}
         self.attempts=[t for t in self.attempts if t>now-60]
+    def persist_sessions(self):
+        SESSION_PATH.parent.mkdir(parents=True,exist_ok=True)
+        tmp=SESSION_PATH.with_suffix(".tmp");tmp.write_text(json.dumps(self.sessions));tmp.chmod(0o600);tmp.replace(SESSION_PATH)
     async def session(self,request,admin=True):
         self.clean();s=self.sessions.get(digest(request.cookies.get("mdpd_control","")))
         if not s:return None
@@ -322,6 +332,7 @@ class Control(commands.Bot):
     def oauth_config(self):
         return (os.getenv("DISCORD_CLIENT_ID","").strip() or str(self.application_id or ""),os.getenv("DISCORD_CLIENT_SECRET","").strip(),"https://mdpd-discord-bot-production.up.railway.app/discord/callback")
     async def oauth_start(self,request):
+        if await self.session(request,False):return web.HTTPSeeOther("/")
         cid,secret,uri=self.oauth_config()
         if not cid.isdigit() or not secret:return response("<h1>Discord OAuth setup required</h1><p>Configure the client ID and secret on the bot service.</p>",503)
         now=time.monotonic()
@@ -347,8 +358,9 @@ class Control(commands.Bot):
             m=await self.guild().fetch_member(uid)
             if m.bot or m.pending:return response("<h1>Complete server membership first</h1>",403)
         except (aiohttp.ClientError,asyncio.TimeoutError,discord.HTTPException,RuntimeError,KeyError,ValueError):return response("<h1>Discord verification failed</h1><a href='/'>Retry</a>",403)
-        token=secrets.token_urlsafe(32);self.clean();self.sessions[digest(token)]=(m.id,time.monotonic()+3600,secrets.token_urlsafe(24))
-        r=web.HTTPSeeOther("/");r.set_cookie("mdpd_control",token,max_age=3600,secure=True,httponly=True,samesite="Lax",path="/");r.del_cookie(name,path="/",secure=True,httponly=True,samesite="Lax");return r
+        token=secrets.token_urlsafe(32);self.clean();self.sessions[digest(token)]=(m.id,time.time()+SESSION_AGE,secrets.token_urlsafe(24))
+        self.persist_sessions()
+        r=web.HTTPSeeOther("/");r.set_cookie("mdpd_control",token,max_age=SESSION_AGE,secure=True,httponly=True,samesite="Lax",path="/");r.del_cookie(name,path="/",secure=True,httponly=True,samesite="Lax");return r
     async def dashboard_login(self,request):
         self.clean()
         if len(self.attempts)>=30:return response("<h1>Try again in one minute</h1>",429)
@@ -359,8 +371,9 @@ class Control(commands.Bot):
         try:m=await self.guild().fetch_member(v[0])
         except (discord.HTTPException,RuntimeError):return response("<h1>Discord verification unavailable</h1>",503)
         if not self.admin(m):return response("<h1>Access denied</h1>",403)
-        token=secrets.token_urlsafe(32);self.sessions[digest(token)]=(m.id,time.monotonic()+3600,secrets.token_urlsafe(24))
-        r=web.HTTPSeeOther("/");r.set_cookie("mdpd_control",token,max_age=3600,httponly=True,secure=True,samesite="Strict",path="/");return r
+        token=secrets.token_urlsafe(32);self.sessions[digest(token)]=(m.id,time.time()+SESSION_AGE,secrets.token_urlsafe(24))
+        self.persist_sessions()
+        r=web.HTTPSeeOther("/");r.set_cookie("mdpd_control",token,max_age=SESSION_AGE,httponly=True,secure=True,samesite="Strict",path="/");return r
     async def action(self,request):
         s=await self.session(request)
         if not s:return response("<h1>Sign in required</h1><a href='/'>Return</a>",403)
@@ -369,7 +382,7 @@ class Control(commands.Bot):
         action=d.get("action")
         try:
             if action=="logout":
-                self.sessions.pop(digest(request.cookies.get("mdpd_control","")),None);r=web.HTTPSeeOther("/");r.del_cookie("mdpd_control",path="/");return r
+                self.sessions.pop(digest(request.cookies.get("mdpd_control","")),None);self.persist_sessions();r=web.HTTPSeeOther("/");r.del_cookie("mdpd_control",path="/");return r
             if action=="save":
                 interval=int(d.get("interval","0"));presence=str(d.get("presence","")).strip()
                 if not 30<=interval<=900 or not 1<=len(presence)<=80 or d.get("enabled") not in ("yes","no"):raise RuntimeError("Invalid settings")
