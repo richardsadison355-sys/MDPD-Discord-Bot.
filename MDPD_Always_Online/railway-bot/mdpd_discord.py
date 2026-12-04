@@ -116,6 +116,16 @@ class Control(commands.Bot):
             data=await self.binding_data()
             LOG.info("Website effective role bindings: %s",json.dumps(data["roles"],ensure_ascii=True))
         except (RuntimeError,discord.HTTPException,KeyError) as exc:LOG.warning("Role mapping verification unavailable: %s",type(exc).__name__)
+    async def on_member_join(self,member):
+        if member.guild.id!=self.guild_id:return
+        try:
+            channel=member.guild.get_channel(1577449479714373762) or await member.guild.fetch_channel(1577449479714373762)
+            if not isinstance(channel,discord.TextChannel) or channel.guild.id!=self.guild_id:
+                LOG.warning("Welcome channel is not a text channel in the configured server")
+                return
+            await channel.send("Welcome to the MRPD official server, "+member.mention+"!",allowed_mentions=discord.AllowedMentions(everyone=False,roles=False,users=[member],replied_user=False))
+            LOG.info("Welcome message sent")
+        except discord.HTTPException as exc:LOG.warning("Welcome message failed: HTTP %s",exc.status)
     @web.middleware
     async def security(self,request,handler):
         try:r=await handler(request)
