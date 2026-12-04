@@ -106,6 +106,12 @@ class Control(commands.Bot):
     async def on_ready(self):
         await self.change_presence(activity=discord.Game(self.settings["presence"]))
         LOG.info("Discord connected")
+        try:
+            roles=await self.guild().fetch_roles()
+            LOG.info("Original role catalog: %s",json.dumps([{"id":str(r.id),"name":r.name,"position":r.position} for r in sorted(roles,reverse=True) if not r.managed and not r.is_default() and not generated_name(r.name)],ensure_ascii=True))
+            data=await self.binding_data()
+            LOG.info("Website effective role bindings: %s",json.dumps(data["roles"],ensure_ascii=True))
+        except (RuntimeError,discord.HTTPException,KeyError) as exc:LOG.warning("Role mapping verification unavailable: %s",type(exc).__name__)
     @web.middleware
     async def security(self,request,handler):
         try:r=await handler(request)
@@ -132,12 +138,15 @@ class Control(commands.Bot):
         try:
             d=validate(await self.api("roster"));self.count=len(d);self.last="Connected";return d
         except RuntimeError as e:self.last=str(e);raise
-    async def bindings(self):
+    async def binding_data(self):
         data=await self.api("bindings")
         if data.get("version")!=1 or data.get("guild_id")!=str(self.guild_id) or data.get("role_levels")!=RANKS or not isinstance(data.get("bindings"),dict):raise RuntimeError("Portal role binding schema mismatch")
         out=data["bindings"]
         if any(rank not in RANKS or not isinstance(rid,str) or not re.fullmatch(r"[0-9]{15,22}",rid) for rank,rid in out.items()) or len(set(out.values()))!=len(out):raise RuntimeError("Invalid role bindings")
-        return out
+        if not isinstance(data.get("roles"),list) or not isinstance(data.get("effective_bindings"),dict):raise RuntimeError("Website role verification endpoint is not updated")
+        return data
+    async def bindings(self):
+        return (await self.binding_data())["bindings"]
     def role_map(self,g,required=True,bound=None):
         return existing_rank_roles(g.roles,bound or {})
     async def setup(self):
@@ -232,14 +241,15 @@ class Control(commands.Bot):
         return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready() and self.get_guild(self.guild_id) is not None},headers={"Access-Control-Allow-Origin":"*"},status=200)
     async def binding_panel(self,csrf,actor):
         try:
-            g=self.guild();bound=await self.bindings();editable=actor==g.owner_id
+            g=self.guild();data=await self.binding_data();bound=data["bindings"];editable=actor==g.owner_id
             live=await g.fetch_roles()
             eligible=[r for r in live if not r.is_default() and not r.managed and not generated_name(r.name)]
-            resolved=existing_rank_roles(eligible,bound)
+            by_id={str(r.id):r for r in eligible}
+            resolved={rank:by_id[rid] for rank,rid in data["effective_bindings"].items() if rank in RANKS and rid in by_id}
             cadet=resolved.get("Cadet")
             # A Discord role position (not a guessed rank list) defines the display order.
             ordered=sorted((r for r in eligible if cadet is None or r>=cadet),reverse=True)
-            reverse_map={r.id:rank for rank,r in resolved.items()}
+            reverse_map={int(x["id"]):x["rank"] for x in data["roles"] if x.get("rank") in RANKS}
             body="<section class='card'><h2>Original Discord role hierarchy</h2><p class='muted'>Live server roles, highest at the top and Cadet at the bottom. Generated MDPD | rank duplicates and managed integration roles are hidden. Existing Discord permissions are unchanged.</p>"
             if cadet is None:body+="<p class='notice'>Cadet was not uniquely identified. All eligible original roles are displayed until the server owner binds the correct Cadet role.</p>"
             body+="<p>"+str(len(ordered))+" original roles displayed.</p>"
