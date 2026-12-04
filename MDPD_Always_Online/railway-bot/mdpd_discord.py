@@ -233,22 +233,35 @@ class Control(commands.Bot):
     async def binding_panel(self,csrf,actor):
         try:
             g=self.guild();bound=await self.bindings();editable=actor==g.owner_id
-            body="<section class='card'><h2>Website role bindings</h2><p class='muted'>Use existing Discord rank roles. Generated MDPD rank duplicates are excluded. Website rank permissions are verified from Discord; existing Discord role assignments and permissions are never rewritten. Only the Discord server owner can save bindings.</p>"
-            for rank,level in RANKS.items():
-                chosen=bound.get(rank,"")
-                current=g.get_role(int(chosen)) if chosen else None
-                options="<option value=''>Automatic rank name</option>"
-                for r in sorted(g.roles,key=lambda r:r.position,reverse=True):
-                    if r.is_default() or r.managed or generated_name(r.name):continue
-                    selected=" selected" if str(r.id)==chosen else ""
-                    perm=", ".join(k.replace("_"," ") for k,v in r.permissions if v) or "No guild permissions"
-                    mode="Verification only" if r>=g.me.top_role or r.permissions.value else "Sync eligible"
-                    options+="<option value='"+str(r.id)+"'"+selected+">"+escape(r.name+" · "+mode+" · "+perm)+"</option>"
-                body+="<div class='cmd'><div><strong>"+escape(rank)+"</strong><div class='muted'>Website permission level "+str(level)+" · "+escape(current.name if current else ("Missing bound role" if chosen else "Automatic"))+"</div></div></div>"
-                if editable:body+="<form method='post' action='/admin'>"+csrf+"<input type='hidden' name='rank' value='"+escape(rank,quote=True)+"'><label>Discord role<select name='role_id'>"+options+"</select></label><button name='action' value='bind'>Save binding</button></form>"
-            if editable:body+="<h3>Remove generated rank duplicates</h3><p>Preview first. Cleanup removes only exact MDPD | rank duplicates with a unique existing replacement, no missing member assignments, and no unmatched channel permission overwrites. Other roles are untouched.</p><form method='post' action='/admin'>"+csrf+"<button name='action' value='preview_cleanup'>Preview cleanup</button><label>Type REMOVE to delete eligible duplicates<input name='confirm' autocomplete='off'></label><button name='action' value='cleanup'>Remove eligible duplicates</button></form>"
+            live=await g.fetch_roles()
+            eligible=[r for r in live if not r.is_default() and not r.managed and not generated_name(r.name)]
+            resolved=existing_rank_roles(eligible,bound)
+            cadet=resolved.get("Cadet")
+            # A Discord role position (not a guessed rank list) defines the display order.
+            ordered=sorted((r for r in eligible if cadet is None or r>=cadet),reverse=True)
+            reverse_map={r.id:rank for rank,r in resolved.items()}
+            body="<section class='card'><h2>Original Discord role hierarchy</h2><p class='muted'>Live server roles, highest at the top and Cadet at the bottom. Generated MDPD | rank duplicates and managed integration roles are hidden. Existing Discord permissions are unchanged.</p>"
+            if cadet is None:body+="<p class='notice'>Cadet was not uniquely identified. All eligible original roles are displayed until the server owner binds the correct Cadet role.</p>"
+            body+="<p>"+str(len(ordered))+" original roles displayed.</p>"
+            for r in ordered:
+                rank=reverse_map.get(r.id)
+                saved=bool(rank and bound.get(rank)==str(r.id))
+                perm=", ".join(k.replace("_"," ") for k,v in r.permissions if v) or "No guild permissions"
+                body+="<div class='cmd'><div><strong>"+escape(r.name)+"</strong><div class='muted'>Discord role ID "+str(r.id)+" · Position "+str(r.position)+"</div><div class='muted'>"+escape(("Website: "+rank+" · Level "+str(RANKS[rank])+(" · Saved binding" if saved else " · Automatic")) if rank else "Website: Not bound")+"</div><details><summary>Discord permissions</summary><p>"+escape(perm)+"</p></details></div></div>"
+                if editable:
+                    opts="<option value=''>Choose website rank</option>"
+                    for name,level in RANKS.items():
+                        if name in resolved and resolved[name].id!=r.id:continue
+                        opts+="<option value='"+escape(name,quote=True)+"'"+(" selected" if name==rank else "")+">"+escape(name+" · Level "+str(level))+"</option>"
+                    body+="<form method='post' action='/admin'>"+csrf+"<input type='hidden' name='role_id' value='"+str(r.id)+"'><label>Website rank<select name='rank' required>"+opts+"</select></label><button name='action' value='bind'>Bind existing role</button></form>"
+                    if saved:body+="<form method='post' action='/admin'>"+csrf+"<input type='hidden' name='rank' value='"+escape(rank,quote=True)+"'><input type='hidden' name='role_id' value=''><button name='action' value='bind'>Remove saved binding</button></form>"
+            if not ordered:body+="<p>No eligible existing Discord roles found.</p>"
+            if editable:
+                # Allow correcting a stale or incorrect Cadet boundary or replacing a saved binding.
+                body+="<details><summary>Advanced binding correction</summary><p>Choose any existing server role to replace a website rank mapping, including roles below the current Cadet boundary.</p><form method='post' action='/admin'>"+csrf+"<label>Website rank<select name='rank' required>"+"".join("<option value='"+escape(rank,quote=True)+"'>"+escape(rank)+"</option>" for rank in RANKS)+"</select></label><label>Original Discord role<select name='role_id'><option value=''>Remove saved binding</option>"+"".join("<option value='"+str(r.id)+"'>"+escape(r.name)+"</option>" for r in sorted(eligible,reverse=True))+"</select></label><button name='action' value='bind'>Save binding correction</button></form></details>"
+                body+="<h3>Remove generated rank duplicates</h3><p>Preview first. Only eligible duplicate rank roles are removed; roles still needed for member or channel access are skipped.</p><form method='post' action='/admin'>"+csrf+"<button name='action' value='preview_cleanup'>Preview cleanup</button><label>Type REMOVE to delete eligible duplicates<input name='confirm' autocomplete='off'></label><button name='action' value='cleanup'>Remove eligible duplicates</button></form>"
             return body+"</section>"
-        except (RuntimeError,discord.HTTPException):return "<section class='card'><h2>Website role bindings</h2><p>Cannot load server roles or portal bindings. Check both services are online.</p></section>"
+        except (RuntimeError,discord.HTTPException):return "<section class='card'><h2>Original Discord role hierarchy</h2><p>Cannot load live server roles or portal bindings. Check both services are online.</p></section>"
     async def home(self,request):
         s=await self.session(request)
         online=self.is_ready() and self.get_guild(self.guild_id) is not None
@@ -257,7 +270,7 @@ class Control(commands.Bot):
         if client_id and str(client_id).isdigit():
             url="https://discord.com/oauth2/authorize?"+urlencode({"client_id":client_id,"scope":"bot applications.commands","permissions":str(discord.Permissions(manage_roles=True,manage_channels=True,view_channel=True,send_messages=True,read_message_history=True).value),"guild_id":self.guild_id,"disable_guild_select":"true"})
             invite="<a class='btn primary' href='"+escape(url,quote=True)+"'>Invite bot to Discord</a>"
-        body="<div class='eyebrow'>BOT OPERATIONS / LIVE CONTROL</div><h1>Your department.<br>Your bot.</h1><p class='muted'>Manage the MDPD Discord integration from any device.</p><div class='actions'>"+invite+"<a class='btn' href='"+PORTAL+"'>Personnel portal</a></div><div class='grid'><section class='card'><small>DISCORD CONNECTION</small><div class='metric "+("ok" if online else "warn")+"'>"+("Online" if online else "Offline / connecting")+"</div></section><section class='card'><small>SLASH COMMANDS</small><div class='metric'>"+str(len(COMMANDS))+"</div></section><section class='card'><small>DEPARTMENT RANKS</small><div class='metric'>12</div></section></div>"
+        body="<div class='eyebrow'>BOT OPERATIONS / LIVE CONTROL</div><h1>Your department.<br>Your bot.</h1><p class='muted'>Manage the MDPD Discord integration from any device.</p><div class='actions'>"+invite+"<a class='btn' href='"+PORTAL+"'>Personnel portal</a></div><div class='grid'><section class='card'><small>DISCORD CONNECTION</small><div class='metric "+("ok" if online else "warn")+"'>"+("Online" if online else "Offline / connecting")+"</div></section><section class='card'><small>SLASH COMMANDS</small><div class='metric'>"+str(len(COMMANDS))+"</div></section><section class='card'><small>ROLE SOURCE</small><div class='metric'>Live Discord</div></section></div>"
         if not online:
             body+="<p class=\'notice\'>"+escape(self.last if self.last.startswith(("Discord startup","Command registration")) else "Discord connection not ready. Check bot token, server membership and Server Members Intent.")+"</p>"
         if s:
