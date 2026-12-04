@@ -68,17 +68,18 @@ class Control(commands.Bot):
         self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[]
         self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
         self.install_commands()
-    async def setup_hook(self):
+    async def start_web(self):
         self.portal_http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         app=web.Application(client_max_size=8192,middlewares=[self.security])
         app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.post("/login",self.login),web.post("/admin",self.action)])
         self.runner=web.AppRunner(app,access_log=None);await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
+        LOG.info("Control center HTTP listener started")
+    async def setup_hook(self):
         await self.tree.sync(guild=self.ref)
         self.periodic.change_interval(seconds=self.settings["interval"]);self.periodic.start()
     async def close(self):
         self.periodic.cancel()
-        if self.runner:await self.runner.cleanup()
         if self.portal_http:await self.portal_http.close()
         await super().close()
     async def on_ready(self):
@@ -190,7 +191,7 @@ class Control(commands.Bot):
             return s if self.admin(m) else None
         except (discord.HTTPException,RuntimeError):return None
     async def health(self,request):
-        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready()},status=200 if self.is_ready() and self.get_guild(self.guild_id) is not None else 503)
+        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready()},status=200)
     async def home(self,request):
         s=await self.session(request)
         online=self.is_ready() and self.get_guild(self.guild_id) is not None
@@ -198,7 +199,7 @@ class Control(commands.Bot):
         if self.application_id:
             url="https://discord.com/oauth2/authorize?"+urlencode({"client_id":self.application_id,"scope":"bot applications.commands","permissions":str(discord.Permissions(manage_roles=True,manage_channels=True,view_channel=True,send_messages=True,read_message_history=True).value),"guild_id":self.guild_id,"disable_guild_select":"true"})
             invite="<a class='btn primary' href='"+escape(url,quote=True)+"'>Invite bot to Discord</a>"
-        body="<div class='eyebrow'>BOT OPERATIONS / LIVE CONTROL</div><h1>Your department.<br>Your bot.</h1><p class='muted'>Manage the MDPD Discord integration from any device.</p><div class='actions'>"+invite+"<a class='btn' href='"+PORTAL+"'>Personnel portal</a></div><div class='grid'><section class='card'><small>DISCORD CONNECTION</small><div class='metric "+("ok" if online else "warn")+"'>"+("Online" if online else "Connecting")+"</div></section><section class='card'><small>SLASH COMMANDS</small><div class='metric'>"+str(len(COMMANDS))+"</div></section><section class='card'><small>DEPARTMENT RANKS</small><div class='metric'>12</div></section></div>"
+        body="<div class='eyebrow'>BOT OPERATIONS / LIVE CONTROL</div><h1>Your department.<br>Your bot.</h1><p class='muted'>Manage the MDPD Discord integration from any device.</p><div class='actions'>"+invite+"<a class='btn' href='"+PORTAL+"'>Personnel portal</a></div><div class='grid'><section class='card'><small>DISCORD CONNECTION</small><div class='metric "+("ok" if online else "warn")+"'>"+("Online" if online else "Offline / connecting")+"</div></section><section class='card'><small>SLASH COMMANDS</small><div class='metric'>"+str(len(COMMANDS))+"</div></section><section class='card'><small>DEPARTMENT RANKS</small><div class='metric'>12</div></section></div>"
         if s:
             csrf="<input type='hidden' name='csrf' value='"+escape(s[2],quote=True)+"'>"
             selected=lambda v:" selected" if self.settings["enabled"]==v else ""
@@ -296,4 +297,18 @@ if __name__=="__main__":
         assert instance.http is not None and instance.portal_http is None
         assert len(instance.tree.get_commands(guild=instance.ref))==len(COMMANDS)
         print("Bot self-test passed")
-    else:Control().run(os.environ["DISCORD_BOT_TOKEN"],log_handler=None)
+    else:
+        async def main():
+            bot=Control()
+            await bot.start_web()
+            try:
+                await bot.start(os.environ["DISCORD_BOT_TOKEN"])
+            except Exception as exc:
+                LOG.error("Discord startup failed: %s",type(exc).__name__)
+                bot.last="Discord startup failed: "+type(exc).__name__
+                # Keep the dashboard reachable for diagnosis; never pretend Discord is online.
+                await asyncio.Event().wait()
+            finally:
+                if bot.runner:await bot.runner.cleanup()
+                await bot.close()
+        asyncio.run(main())
