@@ -20,7 +20,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department roles and channels"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Synchronize linked personnel"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"MDPD | Atlantic Coast RP"}
 def load_settings():
@@ -34,6 +34,20 @@ def save_settings(d):
     tmp=SETTINGS_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(d));tmp.replace(SETTINGS_PATH)
 def digest(v):return hashlib.sha256(v.encode()).hexdigest()
+def generated_name(name):return name in {PREFIX+rank for rank in RANKS}
+def rank_name(name):
+    n=" ".join(name.casefold().split())
+    aliases={"police officer":"Officer","lieutenant":"LT","police lieutenant":"LT","police sergeant":"Sergeant","police captain":"Captain","commander":"Police Commander","assistant chief":"Assistant Chief of Police","chief of police":"Chief","corporal":"Police Corporal","senior officer":"Senior Police Officer","probationary officer":"Probie","police cadet":"Cadet"}
+    return aliases.get(n,next((rank for rank in RANKS if rank.casefold()==n),None))
+def existing_rank_roles(roles,bound):
+    eligible={str(r.id):r for r in roles if not r.managed and not r.is_default() and not generated_name(r.name)}
+    fixed={rank:eligible[rid] for rank,rid in bound.items() if rid in eligible and rank in RANKS}
+    used={str(r.id) for r in fixed.values()}
+    for rank in RANKS:
+        if rank in fixed:continue
+        candidates=[r for rid,r in eligible.items() if rid not in used and rank_name(r.name)==rank]
+        if len(candidates)==1:fixed[rank]=candidates[0];used.add(str(candidates[0].id))
+    return fixed
 def validate(data):
     if not isinstance(data,dict) or data.get("version")!=1 or data.get("role_levels")!=RANKS or not isinstance(data.get("members"),list):
         raise RuntimeError("Portal rank schema mismatch; no roles changed")
@@ -51,6 +65,8 @@ def selftest():
     else:raise AssertionError("Invalid schema accepted")
     assert len(RANKS)==12 and sum(map(len,CHANNELS.values()))==17
     assert len(digest("test"))==64
+    assert generated_name("MDPD | Cadet") and not generated_name("Cadet")
+    assert rank_name("Police Officer")=="Officer" and rank_name("MDPD | Officer") is None
 
 CSS="""
 :root{color-scheme:dark;--bg:#09111e;--card:#111e30;--line:#263951;--text:#e8f1fc;--muted:#9fb2c8;--accent:#77c9ff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#193753 0,transparent 55%),var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:24px 20px 64px}header{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:38px}.brand{display:flex;align-items:center;gap:12px;font-weight:800;letter-spacing:.06em}.mark{display:grid;place-items:center;width:44px;height:44px;border:1px solid #79c7f6;border-radius:14px;background:#183a58;color:#a4deff}small,.muted{color:var(--muted)}h1{font-size:clamp(30px,6vw,48px);line-height:1.12;margin:10px 0}h2{font-size:20px;margin:0 0 14px}p{margin:8px 0 16px}a{color:var(--accent)}.eyebrow{font-size:11px;font-weight:800;letter-spacing:.15em;color:var(--accent)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:22px 0}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:16px}.metric{font-size:24px;font-weight:800;margin-top:6px}.ok{color:#83e6b3}.warn{color:#ffcc84}.actions{display:flex;gap:10px;flex-wrap:wrap}button,.btn{display:inline-flex;justify-content:center;align-items:center;min-height:46px;padding:12px 17px;border:1px solid #41617c;border-radius:10px;font:inherit;font-weight:700;background:#1b3550;color:var(--text);text-decoration:none;cursor:pointer}.primary{background:#8bd2ff;color:#10253a;border-color:#8bd2ff}input,select{width:100%;min-height:46px;border:1px solid #38536d;border-radius:10px;background:#091421;color:var(--text);padding:10px 12px;font:inherit;margin:5px 0 14px}label{display:block;font-weight:600}.cmd{display:flex;justify-content:space-between;gap:12px;align-items:start;padding:13px 0;border-bottom:1px solid var(--line)}.cmd:last-child{border:0}code{color:#9ed9ff;overflow-wrap:anywhere}.tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:20px;padding:3px 9px;white-space:nowrap}.notice{border-left:3px solid var(--accent);padding:12px;background:#162b40;margin:16px 0;overflow-wrap:anywhere}footer{margin-top:30px;color:var(--muted);font-size:12px}@media(max-width:520px){main{padding:18px 14px 40px}.card{padding:17px}.actions>*{flex:1 1 100%}.grid{grid-template-columns:1fr;gap:0}header{margin-bottom:25px}.cmd{gap:7px}}
@@ -123,32 +139,13 @@ class Control(commands.Bot):
         if any(rank not in RANKS or not isinstance(rid,str) or not re.fullmatch(r"[0-9]{15,22}",rid) for rank,rid in out.items()) or len(set(out.values()))!=len(out):raise RuntimeError("Invalid role bindings")
         return out
     def role_map(self,g,required=True,bound=None):
-        bound=bound or {}
-        out={}
-        for rank in RANKS:
-            if rank in bound:
-                found=[r for r in g.roles if str(r.id)==bound[rank]]
-                if not found:raise RuntimeError("Bound role no longer exists: "+rank)
-                r=found[0]
-                # Existing powerful roles can verify access but must never be auto-assigned.
-                if r.managed or r.is_default() or r>=g.me.top_role or r.permissions.value!=0:continue
-            else:
-                found=[r for r in g.roles if r.name==PREFIX+rank and str(r.id) not in bound.values()]
-            if len(found)>1:raise RuntimeError("Duplicate managed rank: "+rank)
-            if not found:
-                if required:raise RuntimeError("Run /setup first")
-                continue
-            r=found[0]
-            if r.managed or r>=g.me.top_role or r.permissions.value!=0:raise RuntimeError("Unsafe role or hierarchy: "+rank)
-            out[rank]=r
-        return out
+        return existing_rank_roles(g.roles,bound or {})
     async def setup(self):
         async with self.lock:
             g=self.guild()
             if not g.me.guild_permissions.manage_roles or not g.me.guild_permissions.manage_channels:raise RuntimeError("Bot requires Manage Roles and Manage Channels")
             bound=await self.bindings();roles=self.role_map(g,False,bound)
-            for rank in RANKS:
-                if rank not in roles and rank not in bound:roles[rank]=await g.create_role(name=PREFIX+rank,permissions=discord.Permissions.none(),reason="MDPD bot setup")
+            if not roles:raise RuntimeError("Bind existing server rank roles before setting up channels. No duplicate roles will be created.")
             made=0
             for category,channels in CHANNELS.items():
                 matches=[c for c in g.categories if c.name==PREFIX+category]
@@ -165,28 +162,47 @@ class Control(commands.Bot):
                     await g.create_text_channel(name,category=cat,overwrites=perms,reason="MDPD bot setup");made+=1
             return "Setup complete. "+str(made)+" new channels; existing channels preserved."
     async def sync(self):
+        # The server's existing roles are authoritative for verification.
+        # Do not add or remove anyone's pre-existing Discord roles.
         async with self.lock:
             g=self.guild();desired=await self.snapshot();bound=await self.bindings();roles=self.role_map(g,False,bound)
-            if not desired:
-                self.last_sync="Empty roster: no roles changed";return self.last_sync
+            checked=matched=missing=0
+            for uid,rank in desired.items():
+                try:m=await g.fetch_member(uid)
+                except discord.NotFound:missing+=1;continue
+                checked+=1
+                if roles.get(rank) in m.roles:matched+=1
+            self.last_sync=f"{checked} checked, {matched} matching, {checked-matched} rank mismatches, {missing} absent; no Discord roles changed"
+            return self.last_sync
+    async def duplicate_cleanup(self,actor,apply=False):
+        async with self.lock:
+            g=self.guild()
+            if actor!=g.owner_id:raise RuntimeError("Only the Discord server owner may remove generated duplicate roles")
             if not g.me.guild_permissions.manage_roles:raise RuntimeError("Bot requires Manage Roles")
+            bound=await self.bindings()
+            # Bindings and role catalog come from the live server.
+            roles=await g.fetch_roles();replacement=existing_rank_roles(roles,bound)
             members=[m async for m in g.fetch_members(limit=None)]
-            managed=set(roles.values());changed=failed=0
-            for m in members:
-                if m.bot or m.id not in desired:continue
-                target=roles.get(desired[m.id])
-                if target is None:continue
-                current=managed.intersection(m.roles)
-                if target in current and len(current)==1:continue
-                if not current and target is None:continue
+            channels=await g.fetch_channels()
+            lines=[]
+            for role in roles:
+                if not generated_name(role.name):continue
+                rank=role.name[len(PREFIX):];target=replacement.get(rank)
+                if role.managed or role.is_default() or role>=g.me.top_role or role.permissions.value:
+                    lines.append(role.name+": skipped; role has permissions or cannot be managed");continue
+                if target is None:
+                    lines.append(role.name+": skipped; bind a unique existing replacement first");continue
+                if any(role in m.roles and target not in m.roles for m in members):
+                    lines.append(role.name+": skipped; members still need the existing replacement role");continue
+                # Never erase a channel permission that the replacement does not already have.
+                if any(role in ch.overwrites and (target not in ch.overwrites or ch.overwrites[role]!=ch.overwrites[target]) for ch in channels):
+                    lines.append(role.name+": skipped; channel permissions still reference the duplicate");continue
+                if not apply:lines.append(role.name+" → "+target.name+": ready to remove");continue
                 try:
-                    # Remove only reserved department roles; never replace unrelated roles.
-                    for r in current:
-                        if r!=target:await m.remove_roles(r,reason="MDPD portal rank sync")
-                    if target is not None and target not in current:await m.add_roles(target,reason="MDPD portal rank sync")
-                    changed+=1
-                except discord.HTTPException:failed+=1
-            self.last_sync=f"{changed} updated, {failed} failed";return self.last_sync
+                    await role.delete(reason="Owner-approved duplicate MDPD rank cleanup")
+                    lines.append(role.name+": removed")
+                except discord.HTTPException:lines.append(role.name+": deletion rejected by Discord")
+            return "\n".join(lines) or "No generated MDPD rank roles found."
     @tasks.loop(seconds=60)
     async def periodic(self):
         if not self.is_ready() or not self.settings["enabled"]:return
@@ -217,19 +233,20 @@ class Control(commands.Bot):
     async def binding_panel(self,csrf,actor):
         try:
             g=self.guild();bound=await self.bindings();editable=actor==g.owner_id
-            body="<section class='card'><h2>Website role bindings</h2><p class='muted'>Bind each website rank to an existing Discord role. Its website permissions come from the rank level; Discord permissions are preserved. Roles with guild-level permissions or above the bot are verification-only. Only the Discord server owner can save bindings.</p>"
+            body="<section class='card'><h2>Website role bindings</h2><p class='muted'>Use existing Discord rank roles. Generated MDPD rank duplicates are excluded. Website rank permissions are verified from Discord; existing Discord role assignments and permissions are never rewritten. Only the Discord server owner can save bindings.</p>"
             for rank,level in RANKS.items():
                 chosen=bound.get(rank,"")
                 current=g.get_role(int(chosen)) if chosen else None
                 options="<option value=''>Automatic rank name</option>"
                 for r in sorted(g.roles,key=lambda r:r.position,reverse=True):
-                    if r.is_default() or r.managed:continue
+                    if r.is_default() or r.managed or generated_name(r.name):continue
                     selected=" selected" if str(r.id)==chosen else ""
                     perm=", ".join(k.replace("_"," ") for k,v in r.permissions if v) or "No guild permissions"
                     mode="Verification only" if r>=g.me.top_role or r.permissions.value else "Sync eligible"
                     options+="<option value='"+str(r.id)+"'"+selected+">"+escape(r.name+" · "+mode+" · "+perm)+"</option>"
                 body+="<div class='cmd'><div><strong>"+escape(rank)+"</strong><div class='muted'>Website permission level "+str(level)+" · "+escape(current.name if current else ("Missing bound role" if chosen else "Automatic"))+"</div></div></div>"
                 if editable:body+="<form method='post' action='/admin'>"+csrf+"<input type='hidden' name='rank' value='"+escape(rank,quote=True)+"'><label>Discord role<select name='role_id'>"+options+"</select></label><button name='action' value='bind'>Save binding</button></form>"
+            if editable:body+="<h3>Remove generated rank duplicates</h3><p>Preview first. Cleanup removes only exact MDPD | rank duplicates with a unique existing replacement, no missing member assignments, and no unmatched channel permission overwrites. Other roles are untouched.</p><form method='post' action='/admin'>"+csrf+"<button name='action' value='preview_cleanup'>Preview cleanup</button><label>Type REMOVE to delete eligible duplicates<input name='confirm' autocomplete='off'></label><button name='action' value='cleanup'>Remove eligible duplicates</button></form>"
             return body+"</section>"
         except (RuntimeError,discord.HTTPException):return "<section class='card'><h2>Website role bindings</h2><p>Cannot load server roles or portal bindings. Check both services are online.</p></section>"
     async def home(self,request):
@@ -246,7 +263,7 @@ class Control(commands.Bot):
         if s:
             csrf="<input type='hidden' name='csrf' value='"+escape(s[2],quote=True)+"'>"
             selected=lambda v:" selected" if self.settings["enabled"]==v else ""
-            body+="<section class='card'><h2>Administrator controls</h2><p>Portal: "+escape(self.last)+" · Linked personnel: "+escape(str(self.count) if self.count is not None else "Not checked")+"</p><p>Last sync: "+escape(self.last_sync)+"</p><form method='post' action='/admin'>"+csrf+"<label>Automatic rank sync<select name='enabled'><option value='yes'"+selected(True)+">Enabled</option><option value='no'"+selected(False)+">Paused</option></select></label><label>Sync interval (seconds)<input name='interval' type='number' min='30' max='900' required value='"+str(self.settings["interval"])+"'></label><label>Bot activity<input name='presence' maxlength='80' required value='"+escape(self.settings["presence"],quote=True)+"'></label><button class='primary' name='action' value='save'>Save settings</button></form><p class='muted'>Settings persist during this deployment; a new container resets them unless persistent storage is attached.</p><form method='post' action='/admin' class='actions'>"+csrf+"<button name='action' value='test'>Test portal</button><button name='action' value='sync'>Sync now</button><button name='action' value='setup'>Create missing roles &amp; channels</button><button name='action' value='logout'>Sign out</button></form></section>"
+            body+="<section class='card'><h2>Administrator controls</h2><p>Portal: "+escape(self.last)+" · Linked personnel: "+escape(str(self.count) if self.count is not None else "Not checked")+"</p><p>Last sync: "+escape(self.last_sync)+"</p><form method='post' action='/admin'>"+csrf+"<label>Automatic rank verification<select name='enabled'><option value='yes'"+selected(True)+">Enabled</option><option value='no'"+selected(False)+">Paused</option></select></label><label>Sync interval (seconds)<input name='interval' type='number' min='30' max='900' required value='"+str(self.settings["interval"])+"'></label><label>Bot activity<input name='presence' maxlength='80' required value='"+escape(self.settings["presence"],quote=True)+"'></label><button class='primary' name='action' value='save'>Save settings</button></form><p class='muted'>Settings persist during this deployment; a new container resets them unless persistent storage is attached.</p><form method='post' action='/admin' class='actions'>"+csrf+"<button name='action' value='test'>Test portal</button><button name='action' value='sync'>Verify roles now</button><button name='action' value='setup'>Create missing channels</button><button name='action' value='logout'>Sign out</button></form></section>"
             body+=await self.binding_panel(csrf,s[0])
         else:
             body+="<section class='card'><h2>Administrator sign in</h2><a class='btn primary' href='/discord/login'>Sign in with Discord</a><p>Alternatively, run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
@@ -311,6 +328,9 @@ class Control(commands.Bot):
             elif action=="test":message=f"Portal connected. {len(await self.snapshot())} linked personnel."
             elif action=="sync":message=await self.sync()
             elif action=="setup":message=await self.setup()
+            elif action in ("preview_cleanup","cleanup"):
+                if action=="cleanup" and d.get("confirm")!="REMOVE":raise RuntimeError("Type REMOVE to confirm deleting eligible duplicate roles")
+                message=await self.duplicate_cleanup(s[0],action=="cleanup")
             elif action=="bind":
                 g=self.guild()
                 if s[0]!=g.owner_id:raise RuntimeError("Only the Discord server owner may change role bindings")
@@ -319,7 +339,7 @@ class Control(commands.Bot):
                 if rid:
                     if not re.fullmatch(r"[0-9]{15,22}",rid):raise RuntimeError("Invalid Discord role")
                     r=g.get_role(int(rid))
-                    if not r or r.managed or r.is_default():raise RuntimeError("Role unavailable or managed")
+                    if not r or r.managed or r.is_default() or generated_name(r.name):raise RuntimeError("Select an existing server role, not a generated MDPD rank")
                 async with self.lock:
                     await self.api("bindings",{"rank":rank,"role_id":rid,"actor":str(s[0]),"guild_id":str(self.guild_id)})
                 message="Role binding saved. Website permissions use the selected rank; Discord permissions were not modified."
@@ -327,7 +347,7 @@ class Control(commands.Bot):
         except (RuntimeError,ValueError,discord.HTTPException) as e:
             message=str(e) if isinstance(e,RuntimeError) else "Action failed; check settings and bot permissions."
         LOG.info("Dashboard action %s by authorized administrator",action)
-        return response("<section class='card'><h1>Operation result</h1><p class='notice'>"+escape(message)+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
+        return response("<section class='card'><h1>Operation result</h1><p class='notice'>" +escape(message).replace('\n','<br>')+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
     def install_commands(self):
         async def admin_action(i,fn):
             if not self.admin(i.user):await i.response.send_message("Admin access required.",ephemeral=True);return
