@@ -106,7 +106,7 @@ class Control(commands.Bot):
         if self.portal_http:await self.portal_http.close()
         await super().close()
     async def on_ready(self):
-        await self.change_presence(activity=discord.Game(self.settings["presence"]))
+        await self.change_presence(activity=discord.CustomActivity(name=self.settings["presence"]))
         LOG.info("Discord connected")
         try:
             roles=await self.guild().fetch_roles()
@@ -349,7 +349,7 @@ class Control(commands.Bot):
                 interval=int(d.get("interval","0"));presence=str(d.get("presence","")).strip()
                 if not 30<=interval<=900 or not 1<=len(presence)<=80 or d.get("enabled") not in ("yes","no"):raise RuntimeError("Invalid settings")
                 new={"enabled":d["enabled"]=="yes","interval":interval,"presence":presence};save_settings(new);self.settings=new
-                self.periodic.change_interval(seconds=interval);await self.change_presence(activity=discord.Game(presence));message="Settings saved."
+                self.periodic.change_interval(seconds=interval);await self.change_presence(activity=discord.CustomActivity(name=presence));message="Settings saved."
             elif action=="test":message=f"Portal connected. {len(await self.snapshot())} linked personnel."
             elif action=="sync":message=await self.sync()
             elif action=="setup":message=await self.setup()
