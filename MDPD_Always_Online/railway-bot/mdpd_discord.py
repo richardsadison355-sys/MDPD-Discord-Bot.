@@ -25,7 +25,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Manage Roles","Assign an existing role"),("unrole","Manage Roles","Remove an existing role"),("say","Manage Messages","Send a message or colored embed"),("access-level","Personnel","Check website access level")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Manage Roles","Assign an existing role"),("unrole","Manage Roles","Remove an existing role"),("say","Manage Messages","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Admin","Send a branded direct message to a member")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -777,6 +777,44 @@ class Control(commands.Bot):
                 else:await i.channel.send(message,allowed_mentions=discord.AllowedMentions.none())
                 return "Message sent."
             await self.moderation_action(i,"manage_messages",run)
+        @self.tree.command(name="dm",description="Send a branded direct message to a server member",guild=self.ref)
+        @app_commands.default_permissions(manage_messages=True)
+        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
+        async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="23573d"):
+            try:
+                g=self.guild()
+                if i.guild_id!=g.id or not self.admin(i.user) or not i.user.guild_permissions.manage_messages:raise RuntimeError("Administrator and Manage Messages permissions required.")
+                if user.guild.id!=g.id or user.bot:raise RuntimeError("Select a human member of this server.")
+                if not message.strip() or len(message)>(3900 if embed else 1800):raise RuntimeError("Message is empty or too long.")
+                if not re.fullmatch(r"[0-9a-fA-F]{6}",color):raise RuntimeError("Invalid color.")
+            except RuntimeError as exc:
+                return await i.response.send_message(str(exc),ephemeral=True)
+            await i.response.defer(ephemeral=True,thinking=True)
+            if not hasattr(self,"dm_times"):self.dm_times={}
+            now=time.monotonic()
+            self.dm_times={k:v for k,v in self.dm_times.items() if now-v<60}
+            if any(k in self.dm_times for k in (("sender",i.user.id),("recipient",user.id))):
+                return await i.followup.send("Please wait one minute before sending another direct message to or from this account.",ephemeral=True)
+            self.dm_times[("sender",i.user.id)]=now;self.dm_times[("recipient",user.id)]=now
+            try:
+                icon=g.icon or (self.user.display_avatar if self.user else None)
+                brand=discord.Embed(color=int(color,16) if embed else 0x23573d)
+                if icon:brand.set_author(name=g.name,icon_url=str(icon.with_size(128)))
+                else:brand.set_author(name=g.name)
+                brand.set_footer(text="Atlantic Coast Roleplay | Sent by "+i.user.display_name[:80])
+                if embed:
+                    brand.description=message
+                    await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    # Discord cannot insert a custom logo inside plain text. Send a separate branded header first.
+                    await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
+                    await user.send(message,allowed_mentions=discord.AllowedMentions.none())
+                LOG.info("Direct message delivered actor=%s recipient=%s",i.user.id,user.id)
+                await i.followup.send("Direct message delivered to "+user.display_name+".",ephemeral=True)
+            except discord.Forbidden:
+                await i.followup.send("Discord blocked delivery. The recipient may have direct messages disabled.",ephemeral=True)
+            except discord.HTTPException:
+                await i.followup.send("Discord could not complete delivery. In plain-text mode the header may have been delivered separately.",ephemeral=True)
         @self.tree.command(name="access-level",description="Check your MDPD website access level",guild=self.ref)
         async def access_level(i:discord.Interaction,website:bool=True):
             await i.response.defer(ephemeral=True,thinking=True)
