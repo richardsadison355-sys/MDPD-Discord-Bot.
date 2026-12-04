@@ -25,7 +25,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+","Assign an existing role"),("unrole","Captain+","Remove an existing role"),("say","Captain+","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -51,7 +51,10 @@ def digest(v):return hashlib.sha256(v.encode()).hexdigest()
 def generated_name(name):return name in {PREFIX+rank for rank in RANKS}
 def rank_name(name):
     n=" ".join(name.casefold().split())
-    aliases={"police officer":"Officer","lieutenant":"LT","police lieutenant":"LT","police sergeant":"Sergeant","police captain":"Captain","commander":"Police Commander","assistant chief":"Assistant Chief of Police","chief of police":"Chief","corporal":"Police Corporal","senior officer":"Senior Police Officer","probationary officer":"Probie","police cadet":"Cadet"}
+    if n.startswith("★》") and n.endswith("《★"):
+        n=n[2:-2].strip()
+        if n.startswith("mdpd "):n=n[5:].strip()
+    aliases={"police officer":"Officer","lieutenant":"LT","police lieutenant":"LT","police sergeant":"Sergeant","police captain":"Captain","commander":"Police Commander","assistant chief":"Assistant Chief of Police","chief of police":"Chief","corporal":"Police Corporal","senior officer":"Senior Police Officer","probationary officer":"Probie","police cadet":"Cadet","police corporal":"Police Corporal","police commander":"Police Commander","deputy chief of police":"Deputy Chief"}
     return aliases.get(n,next((rank for rank in RANKS if rank.casefold()==n),None))
 def existing_rank_roles(roles,bound):
     eligible={str(r.id):r for r in roles if not r.managed and not r.is_default() and not generated_name(r.name)}
@@ -687,7 +690,7 @@ class Control(commands.Bot):
     async def moderation_action(self,i,permission,action,user=None,role=None,captain=False):
         await i.response.defer(ephemeral=True,thinking=True)
         try:
-            actor=await self.captain_actor(i) if captain else None
+            actor=await self.captain_actor(i,allow_administrator=True) if captain else None
             if captain and user is not None:
                 user=await self.guild().fetch_member(user.id)
             if captain and role is not None:
