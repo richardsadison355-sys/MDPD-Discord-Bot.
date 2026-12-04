@@ -25,7 +25,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Manage Roles","Assign an existing role"),("unrole","Manage Roles","Remove an existing role"),("say","Manage Messages","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Admin","Send a branded direct message to a member")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+","Assign an existing role"),("unrole","Captain+","Remove an existing role"),("say","Captain+","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+","Send a branded direct message to a member")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -655,11 +655,23 @@ class Control(commands.Bot):
             return web.HTTPSeeOther("/tools?tab=commands")
         except (RuntimeError,ValueError,discord.HTTPException) as e:
             return response("<h1>Operation failed</h1><p>"+escape(str(e) if isinstance(e,RuntimeError) else "Check channel access and bot permissions.")+"</p><a href='/tools'>Return</a>",400)
-    def moderation_guard(self,i,permission,user=None,role=None):
-        g=self.guild();actor=i.user
+    async def captain_actor(self,i):
+        g=self.guild()
+        if i.guild_id!=g.id or not isinstance(i.user,discord.Member):raise RuntimeError("Use this command in the MDPD server.")
+        try:
+            actor=await g.fetch_member(i.user.id)
+            data=await self.binding_data()
+            ids={str(r.id) for r in actor.roles if not r.managed and not r.is_default() and not generated_name(r.name)}
+            level=max((RANKS[r["rank"]] for r in data["roles"] if r.get("id") in ids and r.get("rank") in RANKS),default=-1)
+        except (discord.HTTPException,RuntimeError,KeyError,TypeError,ValueError):
+            raise RuntimeError("Unable to verify your department rank. Try again later.") from None
+        if actor.bot or actor.pending or level<RANKS["Captain"]:raise RuntimeError("Captain or higher is required to use this command.")
+        return actor
+    def moderation_guard(self,i,permission,user=None,role=None,captain_actor=None):
+        g=self.guild();actor=captain_actor or i.user
         if i.guild_id!=g.id or not isinstance(actor,discord.Member):raise RuntimeError("Use this command in the MDPD server.")
-        if not getattr(actor.guild_permissions,permission,False):raise RuntimeError("You need "+permission.replace("_"," ")+".")
-        if not getattr(g.me.guild_permissions,permission,False):raise RuntimeError("The bot is missing "+permission.replace("_"," ")+".")
+        if captain_actor is None and not getattr(actor.guild_permissions,permission,False):raise RuntimeError("You need "+permission.replace("_"," ")+".")
+        if (captain_actor is None or permission!="manage_messages") and not getattr(g.me.guild_permissions,permission,False):raise RuntimeError("The bot is missing "+permission.replace("_"," ")+".")
         if user is not None:
             if user.guild.id!=g.id or user.id in (g.owner_id,actor.id,g.me.id):raise RuntimeError("This member is protected.")
             if actor.id!=g.owner_id and user.top_role>=actor.top_role:raise RuntimeError("Target is at or above your highest role.")
@@ -670,12 +682,16 @@ class Control(commands.Bot):
             if actor.id!=g.owner_id and role>=actor.top_role:raise RuntimeError("Role is at or above your highest role.")
             if actor.id!=g.owner_id and role.permissions.value & ~actor.guild_permissions.value:raise RuntimeError("You cannot delegate permissions you do not have.")
         return g
-    async def moderation_action(self,i,permission,action,user=None,role=None):
-        try:self.moderation_guard(i,permission,user,role)
-        except RuntimeError as e:
-            await i.response.send_message(str(e),ephemeral=True);return
+    async def moderation_action(self,i,permission,action,user=None,role=None,captain=False):
         await i.response.defer(ephemeral=True,thinking=True)
         try:
+            actor=await self.captain_actor(i) if captain else None
+            if captain and user is not None:
+                user=await self.guild().fetch_member(user.id)
+            if captain and role is not None:
+                role=next((r for r in await self.guild().fetch_roles() if r.id==role.id),None)
+                if role is None:raise RuntimeError("Role no longer exists.")
+            self.moderation_guard(i,permission,user,role,captain_actor=actor)
             result=await action()
             LOG.info("Moderation command %s actor=%s target=%s role=%s",i.command.name,i.user.id,getattr(user,"id",None),getattr(role,"id",None))
             await i.followup.send(result,ephemeral=True)
@@ -746,27 +762,24 @@ class Control(commands.Bot):
                 return "Timeout applied for "+str(minutes)+" minutes." if minutes else "Timeout removed."
             await self.moderation_action(i,"moderate_members",run,user)
         @self.tree.command(name="role",description="Assign an existing server role",guild=self.ref)
-        @app_commands.default_permissions(manage_roles=True)
         async def role_cmd(i:discord.Interaction,user:discord.Member,role:discord.Role):
             async def run():
                 await user.add_roles(role,reason="Role assigned by "+str(i.user.id))
                 return "Role assigned: "+role.name
-            await self.moderation_action(i,"manage_roles",run,user,role)
+            await self.moderation_action(i,"manage_roles",run,user,role,captain=True)
         @self.tree.command(name="unrole",description="Remove an existing server role",guild=self.ref)
-        @app_commands.default_permissions(manage_roles=True)
         async def unrole(i:discord.Interaction,user:discord.Member,role:discord.Role):
             async def run():
                 await user.remove_roles(role,reason="Role removed by "+str(i.user.id))
                 return "Role removed: "+role.name
-            await self.moderation_action(i,"manage_roles",run,user,role)
+            await self.moderation_action(i,"manage_roles",run,user,role,captain=True)
         @self.tree.command(name="say",description="Send a plain message or colored embed",guild=self.ref)
-        @app_commands.default_permissions(manage_messages=True)
         @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
         async def say(i:discord.Interaction,message:str,embed:bool=False,color:str="23573d"):
             async def run():
                 if not i.channel or not isinstance(i.user,discord.Member):raise RuntimeError("Use a server text channel.")
                 perms=i.channel.permissions_for(i.user);bot_perms=i.channel.permissions_for(i.guild.me)
-                if not perms.view_channel or not bot_perms.view_channel or not perms.manage_messages:raise RuntimeError("Channel moderation permission required.")
+                if not perms.view_channel or not bot_perms.view_channel:raise RuntimeError("Channel access required.")
                 if isinstance(i.channel,discord.Thread):
                     if not perms.send_messages_in_threads or not bot_perms.send_messages_in_threads:raise RuntimeError("Thread send permission required.")
                 elif not perms.send_messages or not bot_perms.send_messages:raise RuntimeError("Send Messages permission required.")
@@ -776,23 +789,22 @@ class Control(commands.Bot):
                 if embed:await i.channel.send(embed=discord.Embed(description=message,color=int(color,16)),allowed_mentions=discord.AllowedMentions.none())
                 else:await i.channel.send(message,allowed_mentions=discord.AllowedMentions.none())
                 return "Message sent."
-            await self.moderation_action(i,"manage_messages",run)
+            await self.moderation_action(i,"manage_messages",run,captain=True)
         @self.tree.command(name="dm",description="Send a branded direct message to a server member",guild=self.ref)
-        @app_commands.default_permissions(manage_messages=True)
         @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
         @app_commands.choices(author=[app_commands.Choice(name=label,value=key) for key,label in {"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}.items()])
         async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="23573d",author:str="self"):
             authors={"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}
             if author not in authors:return await i.response.send_message("Invalid author selection.",ephemeral=True)
+            await i.response.defer(ephemeral=True,thinking=True)
             try:
+                await self.captain_actor(i)
                 g=self.guild()
-                if i.guild_id!=g.id or not self.admin(i.user) or not i.user.guild_permissions.manage_messages:raise RuntimeError("Administrator and Manage Messages permissions required.")
                 if user.guild.id!=g.id or user.bot:raise RuntimeError("Select a human member of this server.")
                 if not message.strip() or len(message)>(3900 if embed else 1800):raise RuntimeError("Message is empty or too long.")
                 if not re.fullmatch(r"[0-9a-fA-F]{6}",color):raise RuntimeError("Invalid color.")
             except RuntimeError as exc:
-                return await i.response.send_message(str(exc),ephemeral=True)
-            await i.response.defer(ephemeral=True,thinking=True)
+                return await i.followup.send(str(exc),ephemeral=True)
             if not hasattr(self,"dm_times"):self.dm_times={}
             now=time.monotonic()
             self.dm_times={k:v for k,v in self.dm_times.items() if now-v<60}
