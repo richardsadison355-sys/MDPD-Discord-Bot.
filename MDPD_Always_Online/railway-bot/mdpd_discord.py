@@ -66,10 +66,10 @@ class Control(commands.Bot):
         self.guild_id=int(os.environ["DISCORD_GUILD_ID"]);self.admin_id=int(os.getenv("DISCORD_ADMIN_ROLE_ID","0") or "0")
         self.ref=discord.Object(id=self.guild_id);self.settings=load_settings()
         self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[]
-        self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.http=None
+        self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
         self.install_commands()
     async def setup_hook(self):
-        self.http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        self.portal_http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         app=web.Application(client_max_size=8192,middlewares=[self.security])
         app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.post("/login",self.login),web.post("/admin",self.action)])
         self.runner=web.AppRunner(app,access_log=None);await self.runner.setup()
@@ -79,7 +79,7 @@ class Control(commands.Bot):
     async def close(self):
         self.periodic.cancel()
         if self.runner:await self.runner.cleanup()
-        if self.http:await self.http.close()
+        if self.portal_http:await self.portal_http.close()
         await super().close()
     async def on_ready(self):
         await self.change_presence(activity=discord.Game(self.settings["presence"]))
@@ -102,7 +102,7 @@ class Control(commands.Bot):
         key=os.getenv("MDPD_DISCORD_SYNC_SECRET","").strip()
         if len(key)<32:raise RuntimeError("Website integration secret must contain at least 32 characters")
         try:
-            async with self.http.request("POST" if data is not None else "GET",PORTAL+"/api/discord-sync/"+endpoint,headers={"Authorization":"Bearer "+key},json=data,allow_redirects=False) as r:
+            async with self.portal_http.request("POST" if data is not None else "GET",PORTAL+"/api/discord-sync/"+endpoint,headers={"Authorization":"Bearer "+key},json=data,allow_redirects=False) as r:
                 if r.status!=200:raise RuntimeError("Portal HTTP "+str(r.status)+": "+{401:"Authentication rejected",403:"Access denied",404:"Bridge not installed",503:"Bridge unavailable"}.get(r.status,"Check portal"))
                 return await r.json()
         except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):raise RuntimeError("Portal connection or response failed") from None
