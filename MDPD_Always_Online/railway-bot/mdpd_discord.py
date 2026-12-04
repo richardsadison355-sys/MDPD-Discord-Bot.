@@ -65,13 +65,13 @@ class Control(commands.Bot):
         super().__init__(command_prefix="!",intents=intents,help_command=None,allowed_mentions=discord.AllowedMentions.none())
         self.guild_id=int(os.getenv("DISCORD_GUILD_ID","0") or "0");self.admin_id=int(os.getenv("DISCORD_ADMIN_ROLE_ID","0") or "0")
         self.ref=discord.Object(id=self.guild_id);self.settings=load_settings()
-        self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[]
+        self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[];self.oauth_flows={}
         self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
         self.install_commands()
     async def start_web(self):
         self.portal_http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         app=web.Application(client_max_size=8192,middlewares=[self.security])
-        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.post("/login",self.dashboard_login),web.post("/admin",self.action)])
+        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.get("/discord/login",self.oauth_start),web.get("/discord/callback",self.oauth_callback),web.post("/login",self.dashboard_login),web.post("/admin",self.action)])
         self.runner=web.AppRunner(app,access_log=None);await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
         LOG.info("Control center HTTP listener started")
@@ -249,9 +249,39 @@ class Control(commands.Bot):
             body+="<section class='card'><h2>Administrator controls</h2><p>Portal: "+escape(self.last)+" · Linked personnel: "+escape(str(self.count) if self.count is not None else "Not checked")+"</p><p>Last sync: "+escape(self.last_sync)+"</p><form method='post' action='/admin'>"+csrf+"<label>Automatic rank sync<select name='enabled'><option value='yes'"+selected(True)+">Enabled</option><option value='no'"+selected(False)+">Paused</option></select></label><label>Sync interval (seconds)<input name='interval' type='number' min='30' max='900' required value='"+str(self.settings["interval"])+"'></label><label>Bot activity<input name='presence' maxlength='80' required value='"+escape(self.settings["presence"],quote=True)+"'></label><button class='primary' name='action' value='save'>Save settings</button></form><p class='muted'>Settings persist during this deployment; a new container resets them unless persistent storage is attached.</p><form method='post' action='/admin' class='actions'>"+csrf+"<button name='action' value='test'>Test portal</button><button name='action' value='sync'>Sync now</button><button name='action' value='setup'>Create missing roles &amp; channels</button><button name='action' value='logout'>Sign out</button></form></section>"
             body+=await self.binding_panel(csrf,s[0])
         else:
-            body+="<section class='card'><h2>Administrator sign in</h2><p>Run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
+            body+="<section class='card'><h2>Administrator sign in</h2><a class='btn primary' href='/discord/login'>Sign in with Discord</a><p>Alternatively, run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
         body+="<section class='card'><h2>Command directory</h2>"+''.join("<div class='cmd'><div><code>/"+n+"</code><div class='muted'>"+escape(d)+"</div></div><span class='tag'>"+a+"</span></div>" for n,a,d in COMMANDS)+"</section><section class='card'><h2>Link your personnel account</h2><p>Run <code>/mdpd-link</code>, sign into the personnel portal and enter your private verification code.</p><a class='btn' href='"+PORTAL+"/discord-link'>Link account</a></section>"
         return response(body)
+    def oauth_config(self):
+        return (os.getenv("DISCORD_CLIENT_ID","").strip() or str(self.application_id or ""),os.getenv("DISCORD_CLIENT_SECRET","").strip(),"https://mdpd-discord-bot-production.up.railway.app/discord/callback")
+    async def oauth_start(self,request):
+        cid,secret,uri=self.oauth_config()
+        if not cid.isdigit() or not secret:return response("<h1>Discord OAuth setup required</h1><p>Configure the client ID and secret on the bot service.</p>",503)
+        now=time.monotonic()
+        self.oauth_flows={k:v for k,v in self.oauth_flows.items() if v>now}
+        if len(self.oauth_flows)>=2000:return response("<h1>Try again later</h1>",429)
+        state=secrets.token_urlsafe(32);self.oauth_flows[digest(state)]=now+600
+        r=web.HTTPFound("https://discord.com/oauth2/authorize?"+urlencode({"client_id":cid,"redirect_uri":uri,"response_type":"code","scope":"identify","state":state}))
+        r.set_cookie("__Host-mdpd-oauth-"+digest(state)[:24],state,max_age=600,secure=True,httponly=True,samesite="Lax",path="/")
+        return r
+    async def oauth_callback(self,request):
+        state=request.query.get("state","");code=request.query.get("code","")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}",state):return response("<h1>Invalid login state</h1><a href='/'>Retry</a>",403)
+        name="__Host-mdpd-oauth-"+digest(state)[:24]
+        if not hmac.compare_digest(request.cookies.get(name,""),state) or self.oauth_flows.pop(digest(state),0)<time.monotonic() or not code:return response("<h1>Expired or invalid Discord login</h1><a href='/'>Retry</a>",403)
+        cid,secret,uri=self.oauth_config()
+        try:
+            async with self.portal_http.post("https://discord.com/api/v10/oauth2/token",data={"client_id":cid,"client_secret":secret,"grant_type":"authorization_code","code":code,"redirect_uri":uri},allow_redirects=False) as r:
+                if r.status!=200:return response("<h1>Discord token exchange failed</h1><a href='/'>Retry</a>",403)
+                access=(await r.json())["access_token"]
+            async with self.portal_http.get("https://discord.com/api/v10/users/@me",headers={"Authorization":"Bearer "+access},allow_redirects=False) as r:
+                if r.status!=200:return response("<h1>Discord identity verification failed</h1>",403)
+                uid=int((await r.json())["id"])
+            m=await self.guild().fetch_member(uid)
+            if not self.admin(m):return response("<h1>Administrator access required</h1><a href='/'>Return</a>",403)
+        except (aiohttp.ClientError,asyncio.TimeoutError,discord.HTTPException,RuntimeError,KeyError,ValueError):return response("<h1>Discord verification failed</h1><a href='/'>Retry</a>",403)
+        token=secrets.token_urlsafe(32);self.clean();self.sessions[digest(token)]=(m.id,time.monotonic()+3600,secrets.token_urlsafe(24))
+        r=web.HTTPSeeOther("/");r.set_cookie("mdpd_control",token,max_age=3600,secure=True,httponly=True,samesite="Lax",path="/");r.del_cookie(name,path="/",secure=True,httponly=True,samesite="Lax");return r
     async def dashboard_login(self,request):
         self.clean()
         if len(self.attempts)>=30:return response("<h1>Try again in one minute</h1>",429)
