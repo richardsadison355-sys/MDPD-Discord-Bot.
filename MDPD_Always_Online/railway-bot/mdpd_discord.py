@@ -780,7 +780,10 @@ class Control(commands.Bot):
         @self.tree.command(name="dm",description="Send a branded direct message to a server member",guild=self.ref)
         @app_commands.default_permissions(manage_messages=True)
         @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
-        async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="23573d"):
+        @app_commands.choices(author=[app_commands.Choice(name=label,value=key) for key,label in {"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}.items()])
+        async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="23573d",author:str="self"):
+            authors={"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}
+            if author not in authors:return await i.response.send_message("Invalid author selection.",ephemeral=True)
             try:
                 g=self.guild()
                 if i.guild_id!=g.id or not self.admin(i.user) or not i.user.guild_permissions.manage_messages:raise RuntimeError("Administrator and Manage Messages permissions required.")
@@ -799,9 +802,10 @@ class Control(commands.Bot):
             try:
                 icon=g.icon or (self.user.display_avatar if self.user else None)
                 brand=discord.Embed(color=int(color,16) if embed else 0x23573d)
-                if icon:brand.set_author(name=g.name,icon_url=str(icon.with_size(128)))
-                else:brand.set_author(name=g.name)
-                brand.set_footer(text="Atlantic Coast Roleplay | Sent by "+i.user.display_name[:80])
+                author_label=i.user.display_name if author=="self" else authors[author]
+                if icon:brand.set_author(name=author_label,icon_url=str(icon.with_size(128)))
+                else:brand.set_author(name=author_label)
+                brand.set_footer(text=g.name[:100]+" | Sent by "+i.user.display_name[:80]+" ("+str(i.user.id)+")")
                 if embed:
                     brand.description=message
                     await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
@@ -809,7 +813,7 @@ class Control(commands.Bot):
                     # Discord cannot insert a custom logo inside plain text. Send a separate branded header first.
                     await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
                     await user.send(message,allowed_mentions=discord.AllowedMentions.none())
-                LOG.info("Direct message delivered actor=%s recipient=%s",i.user.id,user.id)
+                LOG.info("Direct message delivered actor=%s recipient=%s author=%s",i.user.id,user.id,author)
                 await i.followup.send("Direct message delivered to "+user.display_name+".",ephemeral=True)
             except discord.Forbidden:
                 await i.followup.send("Discord blocked delivery. The recipient may have direct messages disabled.",ephemeral=True)
