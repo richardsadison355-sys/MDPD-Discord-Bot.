@@ -1,6 +1,8 @@
 """MDPD Bot Control Center: one Discord worker and a mobile web console."""
 import asyncio, os, time, secrets, hashlib, hmac, logging, json, re
 from html import escape
+from datetime import timedelta
+from discord import app_commands
 from pathlib import Path
 from urllib.parse import urlencode
 import aiohttp
@@ -20,7 +22,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Manage Roles","Assign an existing role"),("unrole","Manage Roles","Remove an existing role"),("say","Manage Messages","Send a message or colored embed"),("access-level","Personnel","Check website access level")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -373,6 +375,32 @@ class Control(commands.Bot):
             message=str(e) if isinstance(e,RuntimeError) else "Action failed; check settings and bot permissions."
         LOG.info("Dashboard action %s by authorized administrator",action)
         return response("<section class='card'><h1>Operation result</h1><p class='notice'>" +escape(message).replace('\n','<br>')+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
+    def moderation_guard(self,i,permission,user=None,role=None):
+        g=self.guild();actor=i.user
+        if i.guild_id!=g.id or not isinstance(actor,discord.Member):raise RuntimeError("Use this command in the MDPD server.")
+        if not getattr(actor.guild_permissions,permission,False):raise RuntimeError("You need "+permission.replace("_"," ")+".")
+        if not getattr(g.me.guild_permissions,permission,False):raise RuntimeError("The bot is missing "+permission.replace("_"," ")+".")
+        if user is not None:
+            if user.guild.id!=g.id or user.id in (g.owner_id,actor.id,g.me.id):raise RuntimeError("This member is protected.")
+            if actor.id!=g.owner_id and user.top_role>=actor.top_role:raise RuntimeError("Target is at or above your highest role.")
+            if user.top_role>=g.me.top_role:raise RuntimeError("Target is at or above the bot's highest role.")
+            if permission=="moderate_members" and (user.guild_permissions.administrator or user.bot):raise RuntimeError("Administrators and bots cannot be timed out.")
+        if role is not None:
+            if role.guild.id!=g.id or role.is_default() or role.managed or role>=g.me.top_role:raise RuntimeError("This role is protected or above the bot.")
+            if actor.id!=g.owner_id and role>=actor.top_role:raise RuntimeError("Role is at or above your highest role.")
+            if actor.id!=g.owner_id and role.permissions.value & ~actor.guild_permissions.value:raise RuntimeError("You cannot delegate permissions you do not have.")
+        return g
+    async def moderation_action(self,i,permission,action,user=None,role=None):
+        try:self.moderation_guard(i,permission,user,role)
+        except RuntimeError as e:
+            await i.response.send_message(str(e),ephemeral=True);return
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:
+            result=await action()
+            LOG.info("Moderation command %s actor=%s target=%s role=%s",i.command.name,i.user.id,getattr(user,"id",None),getattr(role,"id",None))
+            await i.followup.send(result,ephemeral=True)
+        except (discord.HTTPException,RuntimeError,ValueError) as e:
+            await i.followup.send(str(e) if isinstance(e,RuntimeError) else "Discord rejected the action. Check permissions and hierarchy.",ephemeral=True)
     def install_commands(self):
         async def admin_action(i,fn):
             if not self.admin(i.user):await i.response.send_message("Admin access required.",ephemeral=True);return
@@ -416,6 +444,78 @@ class Control(commands.Bot):
         async def website(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
         @self.tree.command(name="mdpd-portal",description="Open the personnel portal",guild=self.ref)
         async def portal(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
+        @self.tree.command(name="ban",description="Ban a server member",guild=self.ref)
+        @app_commands.default_permissions(ban_members=True)
+        async def ban(i:discord.Interaction,user:discord.Member,reason:str="No reason provided"):
+            async def run():
+                await user.ban(reason=("By "+str(i.user.id)+": "+reason)[:500],delete_message_seconds=0)
+                return "Member banned: "+str(user.id)
+            await self.moderation_action(i,"ban_members",run,user)
+        @self.tree.command(name="kick",description="Kick a server member",guild=self.ref)
+        @app_commands.default_permissions(kick_members=True)
+        async def kick(i:discord.Interaction,user:discord.Member,reason:str="No reason provided"):
+            async def run():
+                await user.kick(reason=("By "+str(i.user.id)+": "+reason)[:500])
+                return "Member kicked: "+str(user.id)
+            await self.moderation_action(i,"kick_members",run,user)
+        @self.tree.command(name="timeout",description="Timeout a member; 0 minutes clears timeout",guild=self.ref)
+        @app_commands.default_permissions(moderate_members=True)
+        async def timeout(i:discord.Interaction,user:discord.Member,minutes:app_commands.Range[int,0,40320],reason:str="No reason provided"):
+            async def run():
+                await user.timeout(timedelta(minutes=minutes) if minutes else None,reason=("By "+str(i.user.id)+": "+reason)[:500])
+                return "Timeout applied for "+str(minutes)+" minutes." if minutes else "Timeout removed."
+            await self.moderation_action(i,"moderate_members",run,user)
+        @self.tree.command(name="role",description="Assign an existing server role",guild=self.ref)
+        @app_commands.default_permissions(manage_roles=True)
+        async def role_cmd(i:discord.Interaction,user:discord.Member,role:discord.Role):
+            async def run():
+                await user.add_roles(role,reason="Role assigned by "+str(i.user.id))
+                return "Role assigned: "+role.name
+            await self.moderation_action(i,"manage_roles",run,user,role)
+        @self.tree.command(name="unrole",description="Remove an existing server role",guild=self.ref)
+        @app_commands.default_permissions(manage_roles=True)
+        async def unrole(i:discord.Interaction,user:discord.Member,role:discord.Role):
+            async def run():
+                await user.remove_roles(role,reason="Role removed by "+str(i.user.id))
+                return "Role removed: "+role.name
+            await self.moderation_action(i,"manage_roles",run,user,role)
+        @self.tree.command(name="say",description="Send a plain message or colored embed",guild=self.ref)
+        @app_commands.default_permissions(manage_messages=True)
+        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
+        async def say(i:discord.Interaction,message:str,embed:bool=False,color:str="23573d"):
+            async def run():
+                if not i.channel or not isinstance(i.user,discord.Member):raise RuntimeError("Use a server text channel.")
+                perms=i.channel.permissions_for(i.user);bot_perms=i.channel.permissions_for(i.guild.me)
+                if not perms.view_channel or not bot_perms.view_channel or not perms.manage_messages:raise RuntimeError("Channel moderation permission required.")
+                if isinstance(i.channel,discord.Thread):
+                    if not perms.send_messages_in_threads or not bot_perms.send_messages_in_threads:raise RuntimeError("Thread send permission required.")
+                elif not perms.send_messages or not bot_perms.send_messages:raise RuntimeError("Send Messages permission required.")
+                if embed and (not perms.embed_links or not bot_perms.embed_links):raise RuntimeError("Embed Links permission required.")
+                if not message.strip() or len(message)>(4096 if embed else 2000):raise RuntimeError("Message is empty or too long.")
+                if not re.fullmatch(r"[0-9a-fA-F]{6}",color):raise RuntimeError("Invalid color.")
+                if embed:await i.channel.send(embed=discord.Embed(description=message,color=int(color,16)),allowed_mentions=discord.AllowedMentions.none())
+                else:await i.channel.send(message,allowed_mentions=discord.AllowedMentions.none())
+                return "Message sent."
+            await self.moderation_action(i,"manage_messages",run)
+        @self.tree.command(name="access-level",description="Check your MDPD website access level",guild=self.ref)
+        async def access_level(i:discord.Interaction,website:bool=True):
+            await i.response.defer(ephemeral=True,thinking=True)
+            try:
+                g=self.guild();m=await g.fetch_member(i.user.id)
+                data=await self.binding_data()
+                ids={str(r.id) for r in m.roles}
+                ranks=[x["rank"] for x in data["roles"] if x.get("id") in ids and x.get("rank") in RANKS]
+                if not ranks:msg="No approved website rank verified. Contact command."
+                else:
+                    order=list(RANKS);rank=max(ranks,key=lambda r:(RANKS[r],order.index(r)))
+                    linked=(await self.snapshot()).get(m.id)
+                    if linked:
+                        effective=min((rank,linked),key=lambda r:(RANKS[r],order.index(r)))
+                        msg="Verified Discord rank: "+rank+"\nLinked personnel rank: "+linked+"\nEffective website rank: "+effective+"\nWebsite permission level: "+str(RANKS[effective])
+                    else:msg="Verified Discord rank: "+rank+"\nEligible website permission level: "+str(RANKS[rank])+"\nNo eligible linked account found. Contact command or sign in with Discord."
+                if website:msg+="\n"+PORTAL+"/api/discord/start"
+            except (RuntimeError,discord.HTTPException,KeyError,TypeError):msg="Could not verify website access. Try again or contact command."
+            await i.followup.send(msg,ephemeral=True)
         @self.tree.command(name="help",description="View bot commands",guild=self.ref)
         async def help_cmd(i:discord.Interaction):await i.response.send_message("\n".join("/"+n+" — "+d for n,a,d in COMMANDS),ephemeral=True)
 
