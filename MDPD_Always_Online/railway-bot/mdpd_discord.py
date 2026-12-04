@@ -1,468 +1,259 @@
-"""MDPD ACRP: portal-authoritative Discord role sync (Python 3.10+).
-Import handle() in the website; run this file as a separate Discord bot.
-The website side uses only the standard library.
-"""
-import os
-import re
-import time
-import hmac
-import hashlib
-import secrets
-import sqlite3
-import logging
+"""MDPD Bot Control Center v2 — Discord gateway + secure mobile web console."""
+import asyncio, os, re, time, secrets, hashlib, hmac, logging
 from html import escape
-from urllib.parse import parse_qs
+from urllib.parse import urlencode
+import aiohttp
+from aiohttp import web
+import discord
+from discord import app_commands
+from discord.ext import commands
 
-RANKS = {
-    'Cadet': 0, 'Probie': 1, 'Officer': 2, 'Senior Police Officer': 2,
-    'Police Corporal': 2, 'Sergeant': 3, 'LT': 4, 'Captain': 5,
-    'Police Commander': 6, 'Deputy Chief': 6,
-    'Assistant Chief of Police': 7, 'Chief': 7,
-}
-ROLE_NAMES = {rank: 'MDPD | ' + rank for rank in RANKS}
-PORTAL = 'https://mdpd-production.up.railway.app'
-LINK_PATH = '/discord-link'
-API_PATH = '/api/discord-sync/'
-# Each tuple: channel name, minimum level to read, minimum level to write.
-CHANNELS = {
-    'MDPD | Information': [('portal-access', 0, 5), ('announcements', 0, 5), ('department-sop', 0, 5), ('personnel-chat', 0, 0)],
-    'MDPD | Academy': [('academy-information', 0, 5), ('training-requests', 0, 0), ('academy-chat', 0, 0)],
-    'MDPD | Patrol': [('patrol-chat', 2, 2), ('report-writing', 2, 2), ('radio-information', 2, 5)],
-    'MDPD | Supervisors': [('supervisor-chat', 3, 3), ('lieutenant-office', 4, 4)],
-    'MDPD | Command': [('command-chat', 5, 5), ('personnel-administration', 5, 5), ('executive-command', 6, 6), ('chief-office', 7, 7)],
-}
-
-
-def secret():
-    value = os.environ.get('MDPD_DISCORD_SYNC_SECRET', '')
-    if len(value) < 32:
-        raise RuntimeError('Set MDPD_DISCORD_SYNC_SECRET to a random secret of at least 32 characters.')
-    return value
-
-
-def code_hash(code):
-    return hashlib.sha256(code.encode('ascii')).hexdigest()
-
-
-def tables(c):
-    c.execute('''CREATE TABLE IF NOT EXISTS discord_sync_links (
-        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-        discord_id TEXT NOT NULL UNIQUE, linked_at INTEGER NOT NULL)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS discord_sync_codes (
-        discord_id TEXT PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL,
-        expires INTEGER NOT NULL)''')
-
-
-def html_reply(handler, message, csrf=None, linked=False, status=200):
-    form = ''
-    if csrf is not None:
-        if linked:
-            form = f'<form method="post"><input type="hidden" name="csrf" value="{escape(csrf, quote=True)}"><button name="action" value="unlink">Unlink Discord</button></form>'
-        else:
-            form = f'<form method="post"><input type="hidden" name="csrf" value="{escape(csrf, quote=True)}"><label>One-time Discord code<input name="code" required maxlength="64" autocomplete="off"></label><button name="action" value="link">Link account</button></form>'
-    body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MDPD Discord Link</title><style>body{{background:#101826;color:#edf3fa;font:16px system-ui;margin:0;padding:32px}}main{{max-width:480px;margin:8vh auto;background:#19273b;border:1px solid #40516a;border-radius:18px;padding:28px}}h1{{font-size:24px}}a{{color:#9dd4ff}}input,button{{display:block;box-sizing:border-box;width:100%;padding:12px;margin:12px 0;border-radius:8px;border:1px solid #66788e;font:inherit}}button{{background:#a8d3ff;color:#102039;font-weight:700;cursor:pointer}}small{{color:#c4d2e2}}</style><main><small>ATLANTIC COAST ROLEPLAY · MDPD</small><h1>Discord account link</h1><p>{escape(message)}</p>{form}<p><a href="/">Return to personnel portal</a></p><small>Never enter your Discord or portal password here.</small></main></html>'''.encode()
-    handler.send_response(status)
-    handler.send_header('Content-Type', 'text/html; charset=utf-8')
-    handler.send_header('Content-Length', str(len(body)))
-    handler.send_header('Cache-Control', 'no-store')
-    handler.send_header('X-Content-Type-Options', 'nosniff')
-    handler.send_header('Referrer-Policy', 'no-referrer')
-    handler.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-def read_body(handler, limit=4096):
-    n = int(handler.headers.get('Content-Length', '0'))
-    if not 0 < n <= limit:
-        raise ValueError('Invalid body size')
-    return handler.rfile.read(n).decode('utf-8')
-
-
-def handle(handler, method, path, db, role_levels):
-    """Website hook. Returns False for every existing non-Discord route."""
-    if path != LINK_PATH and not path.startswith(API_PATH):
-        return False
+logging.basicConfig(level=logging.INFO,format='%(levelname)s %(message)s')
+PORTAL='https://mdpd-production.up.railway.app'
+GUILD_ID=int(os.environ['DISCORD_GUILD_ID'])
+ADMIN_ID=int(os.environ.get('DISCORD_ADMIN_ROLE_ID') or '0')
+GUILD=discord.Object(id=GUILD_ID)
+RANKS={'Cadet':0,'Probie':1,'Officer':2,'Senior Police Officer':2,'Police Corporal':2,'Sergeant':3,'LT':4,'Captain':5,'Police Commander':6,'Deputy Chief':6,'Assistant Chief of Police':7,'Chief':7}
+NAMES={r:'MDPD | '+r for r in RANKS}
+LAYOUT={'Verification':[('verify-account',-1,-1)],'Information':[('portal-access',0,5),('announcements',0,5),('department-sop',0,5),('personnel-chat',0,0)],'Academy':[('academy-information',0,5),('training-requests',0,0),('academy-chat',0,0)],'Patrol':[('patrol-chat',2,2),('report-writing',2,2),('radio-information',2,5)],'Supervisors':[('supervisor-chat',3,3),('lieutenant-office',4,4)],'Command':[('command-chat',5,5),('personnel-administration',5,5),('executive-command',6,6),('chief-office',7,7)]}
+DIRECTORY=[('setup','Create MDPD roles and channels','Admin'),('mdpd-setup','Configure department roles and channels','Admin'),('mdpd-status','Check authenticated website connection','Admin'),('mdpd-sync','Run verified rank synchronization','Admin'),('mdpd-dashboard','Get private dashboard sign-in code','Admin'),('mdpd-link','Get a private personnel linking code','Personnel'),('mdpd-rank','View your verified portal rank','Personnel'),('mdpd-portal','Open the personnel website','Everyone'),('website','Open the personnel website','Everyone'),('mdpd-help','List bot commands','Everyone')]
+state={'bridge':'Not checked','sync':'Not run','auto':False,'interval':60,'presence':'MDPD | Atlantic Coast RP','registered':False}
+codes={}; sessions={}; attempts=[]; lock=asyncio.Lock()
+def dashboard_url():
+    domain=os.environ.get('RAILWAY_PUBLIC_DOMAIN','').strip()
+    return 'https://'+domain if re.fullmatch(r'[a-zA-Z0-9.-]+',domain) else ''
+def digest(value):return hashlib.sha256(value.encode()).hexdigest()
+def admin(member):
+    return isinstance(member,discord.Member) and member.guild.id==GUILD_ID and (member.id==member.guild.owner_id or member.guild_permissions.administrator or any(r.id==ADMIN_ID and not r.is_default() and r.name not in NAMES.values() for r in member.roles))
+def guild():
+    g=bot.get_guild(GUILD_ID)
+    if not g or not g.me:raise RuntimeError('Bot is not connected to the configured Discord server.')
+    return g
+async def api(endpoint,data=None):
+    key=os.environ.get('MDPD_DISCORD_SYNC_SECRET','').strip()
+    if len(key)<32:raise RuntimeError('Integration secret missing or shorter than 32 characters.')
     try:
-        key = secret()
-        if path.startswith(API_PATH):
-            import json
-            if not hmac.compare_digest(handler.headers.get('Authorization', '').encode(), ('Bearer ' + key).encode()):
-                handler.reply({'error': 'Unauthorized'}, 401)
-                return True
-            if path == API_PATH + 'roster' and method == 'GET':
-                with db() as c:
-                    tables(c)
-                    rows = c.execute('''SELECT l.discord_id,u.rank,u.level FROM discord_sync_links l
-                        JOIN users u ON u.id=l.user_id WHERE u.active=1 AND u.deleted=0''').fetchall()
-                    # No names, passwords, reports, strikes or other personnel data leave the portal.
-                    members = [{'discord_id': r['discord_id'], 'rank': r['rank'], 'level': r['level']}
-                               for r in rows if role_levels.get(r['rank']) == r['level']]
-                handler.reply({'version': 1, 'role_levels': role_levels, 'members': members})
-                return True
-            if path == API_PATH + 'code' and method == 'POST':
-                if handler.headers.get('Content-Type', '').split(';')[0] != 'application/json':
-                    raise ValueError('JSON required')
-                data = json.loads(read_body(handler))
-                discord_id = str(data.get('discord_id', ''))
-                if not re.fullmatch(r'[0-9]{15,22}', discord_id):
-                    raise ValueError('Invalid Discord ID')
-                code = secrets.token_urlsafe(18)
-                now = int(time.time())
-                with db() as c:
-                    tables(c)
-                    c.execute('DELETE FROM discord_sync_codes WHERE expires<=?', (now,))
-                    c.execute('INSERT OR REPLACE INTO discord_sync_codes VALUES(?,?,?)', (discord_id, code_hash(code), now + 600))
-                handler.reply({'code': code, 'expires_in': 600})
-                return True
-            handler.reply({'error': 'Not found'}, 404)
-            return True
-        if method not in ('GET', 'POST'):
-            html_reply(handler, 'Method not allowed.', status=405)
-            return True
-        with db() as c:
-            tables(c)
-            if method == 'POST':
-                c.execute('BEGIN IMMEDIATE')
-            user, session = handler.session(c)
-            if not user or not session or user['deleted'] or not user['active']:
-                html_reply(handler, 'Sign in to the personnel portal first, then reopen this page.', status=401)
-                return True
-            if user['must_change'] or user['must_complete_profile']:
-                html_reply(handler, 'Complete your required password change and profile setup first.', status=403)
-                return True
-            linked = c.execute('SELECT discord_id FROM discord_sync_links WHERE user_id=?', (user['id'],)).fetchone()
-            csrf = session['csrf']
-            if method == 'GET':
-                html_reply(handler, 'Your Discord account is linked.' if linked else 'Run /mdpd-link in the MDPD Discord server and enter the private code below.', csrf, bool(linked))
-                return True
-            if handler.headers.get('Content-Type', '').split(';')[0] != 'application/x-www-form-urlencoded':
-                raise ValueError('Invalid form')
-            form = parse_qs(read_body(handler), max_num_fields=8)
-            field = lambda name: form.get(name, [''])[0]
-            if not hmac.compare_digest(field('csrf').encode(), csrf.encode()):
-                html_reply(handler, 'Session verification failed. Reload the page and try again.', status=403)
-                return True
-            if field('action') == 'unlink':
-                c.execute('DELETE FROM discord_sync_links WHERE user_id=?', (user['id'],))
-                c.execute('INSERT INTO audit(actor,action,detail,created) VALUES(?,?,?,datetime(\'now\'))', (user['username'], 'Discord unlinked', 'Personnel account'))
-                c.commit()
-                html_reply(handler, 'Discord unlinked. Department roles will be removed at the next successful sync.', csrf)
-                return True
-            if field('action') != 'link' or linked:
-                html_reply(handler, 'Unlink the existing Discord account before linking another.', csrf, bool(linked), 409)
-                return True
-            code = field('code').strip()
-            if not re.fullmatch(r'[A-Za-z0-9_-]{24}', code):
-                html_reply(handler, 'Invalid or expired code. Run /mdpd-link again.', csrf, status=400)
-                return True
-            pending = c.execute('SELECT discord_id FROM discord_sync_codes WHERE code_hash=? AND expires>?', (code_hash(code), int(time.time()))).fetchone()
-            if not pending:
-                html_reply(handler, 'Invalid or expired code. Run /mdpd-link again.', csrf, status=400)
-                return True
-            if c.execute('SELECT 1 FROM discord_sync_links WHERE discord_id=?', (pending['discord_id'],)).fetchone():
-                html_reply(handler, 'This Discord account is already linked to another portal account.', csrf, status=409)
-                return True
-            c.execute('INSERT INTO discord_sync_links VALUES(?,?,?)', (user['id'], pending['discord_id'], int(time.time())))
-            c.execute('DELETE FROM discord_sync_codes WHERE discord_id=?', (pending['discord_id'],))
-            c.execute('INSERT INTO audit(actor,action,detail,created) VALUES(?,?,?,datetime(\'now\'))', (user['username'], 'Discord linked', 'Personnel account'))
-            c.commit()
-            html_reply(handler, 'Discord linked. Your approved MDPD role will appear at the next successful sync.', csrf, True)
-            return True
-    except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError):
-        if path == LINK_PATH:
-            html_reply(handler, 'Invalid request or conflicting account link.', status=400)
-        else:
-            handler.reply({'error': 'Invalid request'}, 400)
-    except Exception:
-        logging.exception('MDPD Discord bridge failed')
-        if path == LINK_PATH:
-            html_reply(handler, 'Discord integration is temporarily unavailable.', status=503)
-        else:
-            handler.reply({'error': 'Integration unavailable'}, 503)
-    return True
-
-
-def run_bot():
-    import asyncio
-    import aiohttp
-    import discord
-    from discord.ext import commands, tasks
-    from discord import app_commands
-
-    token = os.environ['DISCORD_BOT_TOKEN']
-    guild_id = int(os.environ['DISCORD_GUILD_ID'])
-    admin_role_id = int(os.environ.get('DISCORD_ADMIN_ROLE_ID') or '0')
-
-    def is_admin(interaction):
-        member = interaction.user
-        return (member.id == interaction.guild.owner_id or member.guild_permissions.administrator or any(r.id == admin_role_id and not r.is_default() and r.name not in ROLE_NAMES.values() for r in member.roles))
-    guild_ref = discord.Object(id=guild_id)
-    intents = discord.Intents.default()
-    intents.members = True
-    lock = asyncio.Lock()
-
-    class Bot(commands.Bot):
-        async def setup_hook(self):
-            await self.tree.sync(guild=guild_ref)
-            periodic.start()
-
-    bot = Bot(command_prefix='!', intents=intents, allowed_mentions=discord.AllowedMentions.none())
-
-    async def api(endpoint, data=None):
-        headers = {'Authorization': 'Bearer ' + secret()}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.request('POST' if data is not None else 'GET', PORTAL + API_PATH + endpoint, headers=headers, json=data, allow_redirects=False) as response:
-                if response.status != 200:
-                    raise RuntimeError(f'Portal bridge HTTP {response.status}: ' + {404: 'Install website bridge', 401: 'Check matching secret', 403: 'Access denied', 503: 'Check website secret and service'}.get(response.status, 'Check Railway logs'))
-                return await response.json()
-
-    def roles_for(guild, complete=True):
-        found = {}
-        for rank, name in ROLE_NAMES.items():
-            matches = [role for role in guild.roles if role.name == name]
-            if len(matches) > 1:
-                raise RuntimeError(f'Duplicate managed role: {name}')
-            if not matches:
-                if complete:
-                    raise RuntimeError('Run /mdpd-setup first')
-                continue
-            role = matches[0]
-            if role.managed or role >= guild.me.top_role or role.permissions.value != 0:
-                raise RuntimeError(f'Managed role must be below bot and have no global permissions: {name}')
-            found[rank] = role
-        return found
-
-    def overwrites(guild, roles, read, write):
-        result = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                  guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, manage_channels=True)}
-        for rank, role in roles.items():
-            result[role] = discord.PermissionOverwrite(view_channel=RANKS[rank] >= read,
-                read_message_history=RANKS[rank] >= read, send_messages=RANKS[rank] >= write,
-                use_application_commands=RANKS[rank] >= read,
-                create_public_threads=False, create_private_threads=False, send_messages_in_threads=False)
-        return result
-
-    async def setup(guild):
-        async with lock:
-            if not guild.me.guild_permissions.manage_roles or not guild.me.guild_permissions.manage_channels:
-                raise RuntimeError('Bot needs Manage Roles and Manage Channels')
-            roles = roles_for(guild, complete=False)
-            for rank, name in ROLE_NAMES.items():
-                if rank not in roles:
-                    roles[rank] = await guild.create_role(name=name, permissions=discord.Permissions.none(), hoist=True, reason='MDPD portal sync setup')
-            # Public onboarding only: no personnel data is posted here.
-            public = {guild.default_role: discord.PermissionOverwrite(view_channel=True,
-                       read_message_history=True, send_messages=True, use_application_commands=True),
-                      guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)}
-            entry = [c for c in guild.categories if c.name == 'MDPD | Verification']
-            if len(entry) > 1:
-                raise RuntimeError('Duplicate MDPD verification category')
-            if entry:
-                verification = entry[0]
-                await verification.edit(overwrites=public, reason='MDPD portal sync setup')
-            else:
-                verification = await guild.create_category('MDPD | Verification', overwrites=public)
-            entry_channels = [c for c in verification.text_channels if c.name == 'verify-account']
-            if len(entry_channels) > 1:
-                raise RuntimeError('Duplicate verification channel')
-            topic = f'Sign in at {PORTAL}. Run /mdpd-link for a private verification code. Never post passwords or codes here.'
-            if entry_channels:
-                await entry_channels[0].edit(overwrites=public, topic=topic, reason='MDPD portal sync setup')
-            else:
-                await guild.create_text_channel('verify-account', category=verification, overwrites=public, topic=topic)
-            for category_name, channels in CHANNELS.items():
-                matches = [c for c in guild.categories if c.name == category_name]
-                if len(matches) > 1:
-                    raise RuntimeError(f'Duplicate category: {category_name}')
-                category_permissions = overwrites(guild, roles, min(x[1] for x in channels), min(x[2] for x in channels))
-                if matches:
-                    category = matches[0]
-                    await category.edit(overwrites=category_permissions, reason='MDPD portal sync setup')
-                else:
-                    category = await guild.create_category(category_name, overwrites=category_permissions)
-                for name, read, write in channels:
-                    matches = [c for c in category.text_channels if c.name == name]
-                    if len(matches) > 1:
-                        raise RuntimeError(f'Duplicate channel: {name}')
-                    perms = overwrites(guild, roles, read, write)
-                    topic = f'MDPD ACRP | Portal: {PORTAL} | Use /mdpd-link to verify your account.'
-                    if matches:
-                        await matches[0].edit(overwrites=perms, topic=topic, reason='MDPD portal sync setup')
-                    else:
-                        await guild.create_text_channel(name, category=category, overwrites=perms, topic=topic)
-
-    async def snapshot():
-        data = await api('roster')
-        if data.get('version') != 1 or data.get('role_levels') != RANKS or not isinstance(data.get('members'), list):
-            raise RuntimeError('Portal rank schema differs from bot; no Discord roles changed')
-        desired = {}
-        for row in data['members']:
-            did, rank, level = row['discord_id'], row['rank'], row['level']
-            if not isinstance(did, str) or not re.fullmatch(r'[0-9]{15,22}', did) or rank not in RANKS or RANKS[rank] != level or int(did) in desired:
-                raise RuntimeError('Invalid roster snapshot; no Discord roles changed')
-            desired[int(did)] = rank
-        return desired
-
-    async def sync(guild):
-        async with lock:
-            roles = roles_for(guild)
-            desired = await snapshot()
-            managed_ids = {role.id for role in roles.values()}
-            # Fetch complete membership before modifying any roles.
-            members = [m async for m in guild.fetch_members(limit=None)]
-            changed = failed = 0
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as client:
+            async with client.request('POST' if data is not None else 'GET',PORTAL+'/api/discord-sync/'+endpoint,headers={'Authorization':'Bearer '+key},json=data,allow_redirects=False) as res:
+                if res.status!=200:raise RuntimeError('Portal HTTP '+str(res.status)+': '+{401:'authentication rejected',404:'bridge route missing',403:'access denied',503:'bridge unavailable'}.get(res.status,'request unsuccessful'))
+                try:return await res.json()
+                except (ValueError,aiohttp.ContentTypeError):raise RuntimeError('Portal did not return JSON.')
+    except (aiohttp.ClientError,asyncio.TimeoutError):raise RuntimeError('Portal network request failed.')
+async def snapshot():
+    try:
+        raw=await api('roster')
+        if not isinstance(raw,dict) or raw.get('version')!=1 or raw.get('role_levels')!=RANKS or not isinstance(raw.get('members'),list):raise RuntimeError('Portal rank schema mismatch.')
+        out={}
+        for row in raw['members']:
+            if not isinstance(row,dict):raise RuntimeError('Invalid roster.')
+            uid=row.get('discord_id');rank=row.get('rank')
+            if not isinstance(uid,str) or not re.fullmatch(r'[0-9]{15,22}',uid) or rank not in RANKS or row.get('level')!=RANKS[rank] or int(uid) in out:raise RuntimeError('Invalid roster entry.')
+            out[int(uid)]=rank
+        state['bridge']='Connected'
+        return out
+    except Exception as e:
+        state['bridge']=str(e) if isinstance(e,RuntimeError) else 'Invalid portal response'
+        raise RuntimeError(state['bridge']) from None
+def roles_for(g,complete=True):
+    out={}
+    for rank,name in NAMES.items():
+        matches=[r for r in g.roles if r.name==name]
+        if len(matches)>1:raise RuntimeError('Duplicate managed role: '+name)
+        if not matches:
+            if complete:raise RuntimeError('Run /setup first.')
+            continue
+        role=matches[0]
+        if role.managed or role>=g.me.top_role or role.permissions.value!=0:raise RuntimeError('Unsafe role permissions or hierarchy: '+name)
+        out[rank]=role
+    return out
+def perms(g,roles,read,write):
+    result={g.default_role:discord.PermissionOverwrite(view_channel=read<0,send_messages=write<0,read_message_history=read<0,use_application_commands=read<0),g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,manage_channels=True)}
+    for rank,role in roles.items():
+        result[role]=discord.PermissionOverwrite(view_channel=RANKS[rank]>=read,read_message_history=RANKS[rank]>=read,send_messages=RANKS[rank]>=write,use_application_commands=RANKS[rank]>=read,create_public_threads=False,create_private_threads=False,send_messages_in_threads=False)
+    return result
+async def setup():
+    async with lock:
+        g=guild()
+        if not g.me.guild_permissions.manage_roles or not g.me.guild_permissions.manage_channels:raise RuntimeError('Bot requires Manage Roles and Manage Channels.')
+        roles=roles_for(g,False)
+        for rank,name in NAMES.items():
+            if rank not in roles:roles[rank]=await g.create_role(name=name,permissions=discord.Permissions.none(),hoist=True,reason='MDPD setup')
+        created=0
+        for section,items in LAYOUT.items():
+            title='MDPD | '+section
+            cats=[c for c in g.categories if c.name==title]
+            if len(cats)>1:raise RuntimeError('Duplicate category: '+title)
+            cat=cats[0] if cats else await g.create_category(title,overwrites=perms(g,roles,min(x[1] for x in items),min(x[2] for x in items)))
+            for name,read,write in items:
+                matches=[c for c in cat.text_channels if c.name==name]
+                if len(matches)>1:raise RuntimeError('Duplicate channel: '+name)
+                if not matches:
+                    await g.create_text_channel(name,category=cat,overwrites=perms(g,roles,read,write),topic='MDPD ACRP | '+PORTAL+' | /mdpd-link for private verification')
+                    created+=1
+        return '12 rank roles checked; '+str(created)+' channels created. Existing channel permissions preserved.'
+async def sync():
+    async with lock:
+        try:
+            g=guild(); roster=await snapshot(); roles=roles_for(g)
+            members=[m async for m in g.fetch_members(limit=None)]
+            if not roster:raise RuntimeError('No linked personnel; synchronization stopped to protect existing roles.')
+            managed=set(roles.values());changed=failed=0
             for member in members:
-                if member.bot:
-                    continue
-                target = roles.get(desired.get(member.id))
-                remove = [r for r in member.roles if r.id in managed_ids and r != target]
-                add = target is not None and target not in member.roles
-                if not remove and not add:
-                    continue
+                if member.bot:continue
+                target=roles.get(roster.get(member.id)); remove=[r for r in member.roles if r in managed and r!=target]
                 try:
-                    if remove:
-                        await member.remove_roles(*remove, reason='MDPD portal rank synchronization', atomic=True)
-                    if add:
-                        await member.add_roles(target, reason='MDPD portal rank synchronization', atomic=True)
-                    changed += 1
-                except discord.HTTPException:
-                    failed += 1
-                    logging.warning('Discord role update failed for member ID %s', member.id)
-            return changed, failed
-
-    # Local setup app owns this subprocess and its private stdin pipe.
-    @bot.event
-    async def on_ready():
-        logging.info('Bot connected: %s', bot.user)
-        if getattr(bot, '_local_started', False) or os.environ.get('MDPD_LOCAL_CONTROL') != '1':
-            return
-        bot._local_started = True
-        import sys, threading
-        loop = asyncio.get_running_loop()
-        async def local_action(action):
-            guild = bot.get_guild(guild_id)
-            if guild is None:
-                logging.error('Configured server not found; invite bot and check server ID')
-                return
-            try:
-                if action == 'setup':
-                    await setup(guild)
-                    logging.info('Setup complete: MDPD roles and channels configured')
-                elif action == 'sync':
-                    changed, failed = await sync(guild)
-                    logging.info('Manual sync: %s updated, %s failed', changed, failed)
-            except Exception as exc:
-                logging.error('Local %s failed: %s', action, exc)
-        def read_commands():
-            for line in sys.stdin:
-                action = line.strip()
-                if action in ('setup', 'sync') and not loop.is_closed():
-                    asyncio.run_coroutine_threadsafe(local_action(action), loop)
-        threading.Thread(target=read_commands, daemon=True).start()
-
-    @tasks.loop(seconds=60)
-    async def periodic():
-        guild = bot.get_guild(guild_id)
-        if guild:
-            try:
-                changed, failed = await sync(guild)
-                if changed or failed:
-                    logging.info('MDPD sync: %s updated, %s failed', changed, failed)
-            except Exception as exc:
-                logging.warning('MDPD sync skipped: %s', exc)
-
-    @periodic.before_loop
-    async def before_periodic():
-        await bot.wait_until_ready()
-
-    @bot.tree.command(name='setup', description='Configure MDPD Discord server', guild=guild_ref)
-    async def setup_alias(interaction: discord.Interaction):
-        await setup_command.callback(interaction)
-
-    @bot.tree.command(name='mdpd-setup', description='Create MDPD roles and rank-restricted channels', guild=guild_ref)
-    async def setup_command(interaction: discord.Interaction):
-        if not is_admin(interaction):
-            await interaction.response.send_message('Admin role or server owner required.', ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+                    if remove:await member.remove_roles(*remove,reason='MDPD portal sync',atomic=True)
+                    if target and target not in member.roles:await member.add_roles(target,reason='MDPD portal sync',atomic=True)
+                    if remove or (target and target not in member.roles):changed+=1
+                except discord.HTTPException:failed+=1
+            state['sync']=f'{changed} updated · {failed} failed'
+            return state['sync']
+        except Exception as e:
+            state['sync']=str(e) if isinstance(e,RuntimeError) else type(e).__name__
+            raise RuntimeError(state['sync']) from None
+class Bot(commands.Bot):
+    async def setup_hook(self):
         try:
-            await setup(interaction.guild)
-            await interaction.followup.send('MDPD roles and channels configured. Run /mdpd-sync after linking accounts.', ephemeral=True)
-        except Exception as exc:
-            logging.warning('Setup failed: %s', exc)
-            await interaction.followup.send(f'Setup stopped: {exc if isinstance(exc, RuntimeError) else type(exc).__name__}. Check CMD logs. Some changes may already exist.', ephemeral=True)
-
-    @bot.tree.command(name='mdpd-link', description='Link your existing MDPD portal account', guild=guild_ref)
-    @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.user.id)
-    async def link_command(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.tree.sync(guild=GUILD)
+            state['registered']=True
+        except discord.HTTPException:
+            logging.exception('Command registration failed')
+        self.background=asyncio.create_task(worker())
+intents=discord.Intents.default();intents.members=True
+bot=Bot(command_prefix='!',intents=intents,allowed_mentions=discord.AllowedMentions.none())
+async def worker():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
         try:
-            data = await api('code', {'discord_id': str(interaction.user.id)})
-            await interaction.followup.send(f'**Private one-time code:** `{data["code"]}`\nSign in at {PORTAL}, then open {PORTAL + LINK_PATH} and enter this code. It expires in 10 minutes. Do not share it.', ephemeral=True)
-        except Exception as exc:
-            logging.warning('Link code request failed: %s', exc)
-            await interaction.followup.send(f'Link unavailable: {exc if isinstance(exc, RuntimeError) else type(exc).__name__}. Check CMD logs.', ephemeral=True)
-
-    @bot.tree.command(name='mdpd-rank', description='Check your verified MDPD rank', guild=guild_ref)
-    async def rank_command(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+            if state['auto']:await sync()
+            else:await snapshot()
+        except Exception as e:logging.warning('Portal check: %s',type(e).__name__)
+        await asyncio.sleep(state['interval'])
+@bot.event
+async def on_ready():
+    await bot.change_presence(activity=discord.Game(state['presence']))
+    logging.info('MDPD bot gateway ready')
+async def respond(i,action,restricted=False):
+    if i.guild_id!=GUILD_ID or (restricted and not admin(i.user)):
+        await i.response.send_message('Authorized MDPD server or Admin required.',ephemeral=True);return
+    await i.response.defer(ephemeral=True,thinking=True)
+    try:result=await action()
+    except Exception as e:result='Error: '+(str(e) if isinstance(e,RuntimeError) else type(e).__name__)
+    await i.followup.send(result,ephemeral=True)
+async def check():
+    r=await snapshot();return 'Website API connected. '+str(len(r))+' linked personnel.'
+@bot.tree.command(name='setup',description='Configure the MDPD Discord server',guild=GUILD)
+async def cmd_setup(i:discord.Interaction):await respond(i,setup,True)
+@bot.tree.command(name='mdpd-setup',description='Create department ranks and channels',guild=GUILD)
+async def cmd_setup2(i:discord.Interaction):await respond(i,setup,True)
+@bot.tree.command(name='mdpd-status',description='Test authenticated portal connection',guild=GUILD)
+async def cmd_status(i:discord.Interaction):await respond(i,check,True)
+@bot.tree.command(name='mdpd-sync',description='Synchronize verified personnel ranks',guild=GUILD)
+async def cmd_sync(i:discord.Interaction):await respond(i,sync,True)
+@bot.tree.command(name='mdpd-link',description='Get a private personnel verification code',guild=GUILD)
+@app_commands.checks.cooldown(1,30,key=lambda i:i.user.id)
+async def cmd_link(i:discord.Interaction):
+    async def action():
+        data=await api('code',{'discord_id':str(i.user.id)})
+        code=data.get('code','')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{24}',code):raise RuntimeError('Invalid code response.')
+        return f'Private code: {code}\nSign into {PORTAL}, then visit {PORTAL}/discord-link. Expires in 10 minutes. Never share this code.'
+    await respond(i,action)
+@bot.tree.command(name='mdpd-rank',description='View your verified MDPD rank',guild=GUILD)
+async def cmd_rank(i:discord.Interaction):
+    async def action():return 'Verified rank: '+(await snapshot()).get(i.user.id,'Not linked')
+    await respond(i,action)
+@bot.tree.command(name='website',description='Open the personnel website',guild=GUILD)
+async def cmd_website(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
+@bot.tree.command(name='mdpd-portal',description='Open the personnel website',guild=GUILD)
+async def cmd_portal(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
+@bot.tree.command(name='mdpd-help',description='View bot commands',guild=GUILD)
+async def cmd_help(i:discord.Interaction):await i.response.send_message('\n'.join('/'+n+' — '+d+' ('+a+')' for n,d,a in DIRECTORY),ephemeral=True)
+@bot.tree.command(name='mdpd-dashboard',description='Get a private dashboard login code',guild=GUILD)
+@app_commands.checks.cooldown(1,10,key=lambda i:i.user.id)
+async def cmd_dashboard(i:discord.Interaction):
+    if not admin(i.user):return await i.response.send_message('Admin required.',ephemeral=True)
+    url=dashboard_url()
+    if not url:return await i.response.send_message('Dashboard domain is not configured.',ephemeral=True)
+    now=time.monotonic()
+    for k,v in list(codes.items()):
+        if v[1]<now or v[0]==i.user.id:codes.pop(k,None)
+    code=secrets.token_urlsafe(24);codes[digest(code)]=(i.user.id,now+300)
+    await i.response.send_message(f'Open {url}/admin and enter this private login code: {code}\nExpires in 5 minutes. Never share it.',ephemeral=True)
+CSS="""*{box-sizing:border-box}body{margin:0;background:#0a1220;color:#eaf1fb;font:15px system-ui,sans-serif;line-height:1.5}main{max-width:1000px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin:10px 0 24px}.brand{font-weight:800;letter-spacing:.08em;color:#93c5fd}h1{font-size:clamp(26px,6vw,42px);line-height:1.1;margin:12px 0}h2{font-size:19px;margin-top:0}p{color:#aebed4}.hero,.card{background:#142237;border:1px solid #293b55;border-radius:17px;padding:22px;margin-bottom:16px}.hero{background:linear-gradient(120deg,#162f4a,#142237)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.grid .card{margin:0 0 12px}.metric{font-size:23px;font-weight:750;overflow-wrap:anywhere}.tag{font-size:12px;color:#9bc6fb;text-transform:uppercase;letter-spacing:.07em}.buttons{display:flex;gap:10px;flex-wrap:wrap}.btn,button{font:inherit;font-weight:700;background:#2563eb;color:white;border:0;border-radius:10px;padding:12px 16px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;text-decoration:none;cursor:pointer}.secondary{background:#253952;color:#eaf1fb}a{color:#a7cfff}input,select{display:block;width:100%;max-width:500px;min-height:46px;border:1px solid #435875;background:#0d192c;color:white;padding:12px;border-radius:9px;font:inherit;margin:8px 0 15px}label{font-weight:650}.item{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #293b55;padding:14px 0}.item:last-child{border:0}.item code{color:#bcd9ff;font-size:14px}.item p{margin:3px 0;font-size:13px}.access{white-space:nowrap;color:#a3b8d1;font-size:12px}.notice{background:#1b3a42;border:1px solid #37606a;padding:14px;border-radius:10px;margin-bottom:16px;overflow-wrap:anywhere}footer{color:#8da0b9;text-align:center;padding:15px}form.inline{display:inline}small{color:#aebed4}@media(max-width:550px){main{padding:14px}.hero,.card{padding:17px}.buttons>*{flex:1 1 100%}.item{align-items:flex-start}.grid{grid-template-columns:1fr 1fr}.grid .card{padding:13px}.metric{font-size:18px}}"""
+def render(title,body):
+    return web.Response(text='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+escape(title)+' | MDPD Bot</title><style>'+CSS+'</style></head><body><main><header><div class="brand">MDPD / BOT CENTER</div><a href="/">Dashboard home</a></header>'+body+'<footer>ATLANTIC COAST ROLEPLAY · Independent roleplay project</footer></main></body></html>',content_type='text/html',headers={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
+def card(label,value):return '<div class="card"><div class="tag">'+escape(label)+'</div><div class="metric">'+escape(str(value))+'</div></div>'
+def directory():
+    return '<section class="card"><h2>Command directory</h2>'+''.join('<div class="item"><div><code>/'+n+'</code><p>'+escape(d)+'</p></div><span class="access">'+a+'</span></div>' for n,d,a in DIRECTORY)+'</section>'
+def invite():
+    if not bot.user:return ''
+    return 'https://discord.com/oauth2/authorize?'+urlencode({'client_id':str(bot.user.id),'scope':'bot applications.commands','permissions':str(discord.Permissions(view_channel=True,send_messages=True,read_message_history=True,manage_roles=True,manage_channels=True).value),'guild_id':str(GUILD_ID),'disable_guild_select':'true'})
+async def home(req):
+    link=invite()
+    return render('Overview','<section class="hero"><div class="tag">Department operations · v2.0</div><h1>MDPD Bot Control Center</h1><p>Discord management, personnel verification and rank synchronization.</p><div class="buttons">'+('<a class="btn" href="'+escape(link,quote=True)+'">Invite bot to MDPD</a>' if link else '<span>Invite available when the bot connects.</span>')+'<a class="btn secondary" href="/admin">Admin sign in</a><a class="btn secondary" href="'+PORTAL+'">Personnel portal</a></div></section><div class="grid">'+card('Discord gateway','Online' if bot.is_ready() else 'Connecting')+card('Portal bridge','Connected' if state['bridge']=='Connected' else 'Check required')+card('Commands',len(DIRECTORY))+card('Version','2.0')+'</div>'+directory())
+def same_origin(req):
+    url=dashboard_url()
+    return bool(url and req.headers.get('Origin')==url)
+async def auth(req):
+    token=req.cookies.get('mdpd_admin','')
+    if not token or len(token)>128:return None
+    session=sessions.get(digest(token))
+    if not session or session[1]<time.monotonic():return None
+    try:
+        member=await guild().fetch_member(session[0])
+        return session if admin(member) else None
+    except (RuntimeError,discord.HTTPException):return None
+async def login(req):
+    if req.method=='GET':return render('Admin login','<section class="hero"><h1>Administrator access</h1><p>Run /mdpd-dashboard in the MDPD Discord server. Enter your private one-time code below.</p><form method="post"><label for="code">Login code</label><input id="code" name="code" required maxlength="64" autocomplete="off"><button>Sign in securely</button></form></section>')
+    if not same_origin(req):raise web.HTTPForbidden()
+    now=time.monotonic();attempts[:]=[t for t in attempts if t>now-60]
+    if len(attempts)>=20:raise web.HTTPTooManyRequests()
+    attempts.append(now)
+    form=await req.post();code=str(form.get('code','')).strip()
+    entry=codes.pop(digest(code),None)
+    if not entry or entry[1]<now:return render('Login failed','<div class="notice">Invalid or expired code. <a href="/admin">Try again</a></div>')
+    try:member=await guild().fetch_member(entry[0])
+    except (RuntimeError,discord.HTTPException):raise web.HTTPForbidden()
+    if not admin(member):raise web.HTTPForbidden()
+    for k,v in list(sessions.items()):
+        if v[1]<now or v[0]==entry[0]:sessions.pop(k,None)
+    token=secrets.token_urlsafe(32);sessions[digest(token)]=(entry[0],now+3600,secrets.token_urlsafe(24))
+    response=web.HTTPSeeOther('/control');response.set_cookie('mdpd_admin',token,max_age=3600,secure=True,httponly=True,samesite='Strict',path='/');return response
+def button(csrf,action,label):return '<form class="inline" method="post" action="/control"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><button name="action" value="'+action+'">'+label+'</button></form>'
+async def control(req):
+    session=await auth(req)
+    if not session:raise web.HTTPSeeOther('/admin')
+    csrf=session[2];msg=''
+    if req.method=='POST':
+        if not same_origin(req):raise web.HTTPForbidden()
+        form=await req.post()
+        if not hmac.compare_digest(str(form.get('csrf','')),csrf):raise web.HTTPForbidden()
+        action=form.get('action')
         try:
-            rank = (await snapshot()).get(interaction.user.id)
-            msg = f'**Verified rank:** {rank} | Permission level {RANKS[rank]}' if rank else 'No active matching portal account. Run /mdpd-link or contact command.'
-            await interaction.followup.send(msg, ephemeral=True)
-        except Exception:
-            await interaction.followup.send('Portal rank verification unavailable.', ephemeral=True)
-
-    @bot.tree.command(name='website', description='Open MDPD website', guild=guild_ref)
-    async def website_alias(interaction: discord.Interaction):
-        await portal_command.callback(interaction)
-
-    @bot.tree.command(name='mdpd-status', description='Check website integration', guild=guild_ref)
-    async def status_command(interaction: discord.Interaction):
-        if not is_admin(interaction):
-            await interaction.response.send_message('Admin access required.', ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            roster = await snapshot()
-            await interaction.followup.send(f'Website API connected. {len(roster)} linked personnel.', ephemeral=True)
-        except Exception as exc:
-            logging.warning('Status failed: %s', exc)
-            await interaction.followup.send(f'Website API failed: {exc if isinstance(exc, RuntimeError) else type(exc).__name__}.', ephemeral=True)
-
-    @bot.tree.command(name='mdpd-portal', description='Open the MDPD personnel portal', guild=guild_ref)
-    async def portal_command(interaction: discord.Interaction):
-        view = discord.ui.View()
-        view.add_item(discord.ui.Button(label='Open personnel portal', url=PORTAL + '/'))
-        view.add_item(discord.ui.Button(label='Link Discord account', url=PORTAL + LINK_PATH))
-        await interaction.response.send_message('MDPD Personnel Management Portal', view=view, ephemeral=True)
-
-    @bot.tree.command(name='mdpd-sync', description='Refresh Discord roles from the portal', guild=guild_ref)
-    async def sync_command(interaction: discord.Interaction):
-        if not is_admin(interaction):
-            await interaction.response.send_message('Admin role or server owner required.', ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            changed, failed = await sync(interaction.guild)
-            await interaction.followup.send(f'Sync finished: {changed} updated; {failed} failed. Check bot logs for failures.', ephemeral=True)
-        except Exception as exc:
-            logging.warning('Manual sync skipped: %s', exc)
-            await interaction.followup.send(f'Sync stopped: {exc if isinstance(exc, RuntimeError) else type(exc).__name__}. Check CMD logs.', ephemeral=True)
-
-    @bot.tree.error
-    async def command_error(interaction, error):
-        msg = 'Please wait before trying again.' if isinstance(error, app_commands.CommandOnCooldown) else 'Command failed. Contact MDPD command.'
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
-
-    logging.basicConfig(level=logging.INFO)
-    secret()
-    bot.run(token)
-
-
-if __name__ == '__main__':
-    run_bot()
+            if action=='test':msg=await check()
+            elif action=='sync':msg=await sync()
+            elif action=='setup':msg=await setup()
+            elif action=='refresh':
+                registered=await bot.tree.sync(guild=GUILD);state['registered']=True;msg=str(len(registered))+' commands registered.'
+            elif action=='settings':
+                presence=str(form.get('presence','')).strip();interval=int(form.get('interval','60'))
+                if not 1<=len(presence)<=100 or interval not in (60,120,300):raise RuntimeError('Invalid settings.')
+                await bot.change_presence(activity=discord.Game(presence));state.update(presence=presence,interval=interval,auto=form.get('auto')=='yes');msg='Runtime settings saved.'
+            elif action=='logout':
+                sessions.pop(digest(req.cookies.get('mdpd_admin','')),None);response=web.HTTPSeeOther('/');response.del_cookie('mdpd_admin',path='/');return response
+            else:raise web.HTTPBadRequest()
+        except (RuntimeError,ValueError,discord.HTTPException) as e:msg=str(e) if isinstance(e,RuntimeError) else 'Action failed: '+type(e).__name__
+    note='<div class="notice">'+escape(msg)+'</div>' if msg else ''
+    settings='<section class="card"><h2>Bot settings</h2><p>Changes apply immediately and reset when the service restarts.</p><form method="post"><input type="hidden" name="csrf" value="'+csrf+'"><label>Bot activity</label><input name="presence" maxlength="100" required value="'+escape(state['presence'],quote=True)+'"><label>Sync interval</label><select name="interval">'+''.join(f'<option value="{x}" '+('selected' if x==state['interval'] else '')+f'>{x} seconds</option>' for x in (60,120,300))+'</select><label>Automatic rank synchronization</label><select name="auto"><option value="no" '+('selected' if not state['auto'] else '')+'>Paused</option><option value="yes" '+('selected' if state['auto'] else '')+'>Enabled</option></select><button name="action" value="settings">Save settings</button></form></section>'
+    actions='<section class="card"><h2>Management actions</h2><p>Setup preserves existing channel permissions. Sync changes only managed MDPD rank roles and stops on an empty or invalid roster.</p><div class="buttons">'+''.join(button(csrf,a,l) for a,l in [('test','Test portal'),('refresh','Refresh commands'),('setup','Create missing roles & channels'),('sync','Sync ranks now'),('logout','Sign out')])+'</div></section>'
+    return render('Admin controls','<section class="hero"><div class="tag">Authorized administration</div><h1>Bot management</h1><p>Manage the running Discord bot securely.</p></section>'+note+'<div class="grid">'+card('Gateway','Online' if bot.is_ready() else 'Connecting')+card('Portal API',state['bridge'])+card('Last sync',state['sync'])+card('Commands','Registered' if state['registered'] else 'Check required')+'</div>'+actions+settings+directory())
+async def health(req):return web.json_response({'status':'running'},headers={'Cache-Control':'no-store'})
+async def main():
+    app=web.Application(client_max_size=8192)
+    app.router.add_get('/',home);app.router.add_get('/health',health);app.router.add_get('/admin',login);app.router.add_post('/admin',login);app.router.add_get('/control',control);app.router.add_post('/control',control)
+    runner=web.AppRunner(app,access_log=None);await runner.setup()
+    await web.TCPSite(runner,'0.0.0.0',int(os.environ.get('PORT','8080'))).start()
+    try:await bot.start(os.environ['DISCORD_BOT_TOKEN'].strip())
+    finally:await runner.cleanup()
+if __name__=='__main__':asyncio.run(main())
