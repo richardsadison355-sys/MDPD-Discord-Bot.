@@ -22,11 +22,13 @@ CHANNELS={
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
 COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
-def defaults():return {"enabled":True,"interval":60,"presence":"MDPD | Atlantic Coast RP"}
+def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
     try:
         d=json.loads(SETTINGS_PATH.read_text())
-        if type(d["enabled"]) is bool and type(d["interval"]) is int and 30<=d["interval"]<=900 and isinstance(d["presence"],str) and 1<=len(d["presence"])<=80:return d
+        if type(d["enabled"]) is bool and type(d["interval"]) is int and 30<=d["interval"]<=900 and isinstance(d["presence"],str) and 1<=len(d["presence"])<=80:
+            if d["presence"].casefold() in ("mdpd | atlantic coast rp","powered by kite.onl"):d["presence"]="Powered by ACRP"
+            return d
     except (OSError,ValueError,KeyError,TypeError):pass
     return defaults()
 def save_settings(d):
