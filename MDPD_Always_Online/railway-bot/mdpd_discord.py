@@ -70,6 +70,59 @@ def validate(data):
         if not isinstance(uid,str) or not re.fullmatch(r"[0-9]{15,22}",uid) or not isinstance(rank,str) or rank not in RANKS or type(level) is not int or RANKS[rank]!=level or int(uid) in out:raise RuntimeError("Invalid roster; no roles changed")
         out[int(uid)]=rank
     return out
+def validate_flow(raw):
+    if not isinstance(raw,dict):raise RuntimeError("Invalid workflow")
+    nodes=raw.get("nodes");edges=raw.get("edges")
+    if not isinstance(nodes,list) or not isinstance(edges,list) or not 2<=len(nodes)<=25 or len(edges)>48:raise RuntimeError("Add at least one action; maximum 24 blocks")
+    out={};links={};types={"trigger","reply","embed","wait","set","condition"}
+    for n in nodes:
+        if not isinstance(n,dict):raise RuntimeError("Invalid block")
+        ident=n.get("id");kind=n.get("type")
+        if not isinstance(ident,str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}",ident) or ident in out or kind not in types or (ident=="start")!=(kind=="trigger"):raise RuntimeError("Invalid block ID or type")
+        q={"id":ident,"type":kind}
+        for k in ("x","y"):
+            v=n.get(k,0)
+            if type(v) not in (int,float) or not 0<=v<=4000:raise RuntimeError("Invalid block position")
+            q[k]=int(v)
+        if kind in ("reply","embed"):
+            msg=n.get("text","")
+            if not isinstance(msg,str) or not 1<=len(msg.strip())<=1800:raise RuntimeError("Enter a message in every reply block")
+            q["text"]=msg
+            color=n.get("color","d4af52")
+            if not isinstance(color,str) or not re.fullmatch(r"[a-fA-F0-9]{6}",color):raise RuntimeError("Invalid embed color")
+            q["color"]=color
+        elif kind=="wait":
+            v=n.get("seconds",1)
+            if type(v) is not int or not 1<=v<=5:raise RuntimeError("Wait blocks must be 1–5 seconds")
+            q["seconds"]=v
+        elif kind in ("set","condition"):
+            key=n.get("key","")
+            value=n.get("value","")
+            if not isinstance(key,str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,31}",key) or not isinstance(value,str) or len(value)>300:raise RuntimeError("Invalid variable name or value")
+            if kind=="set" and key in ("user","server","user_id"):raise RuntimeError("Built-in variables cannot be overwritten")
+            q.update(key=key,value=value)
+        out[ident]=q
+    if "start" not in out:raise RuntimeError("Missing command trigger")
+    for e in edges:
+        if not isinstance(e,dict):raise RuntimeError("Invalid connection")
+        f=e.get("from");p=e.get("port");t=e.get("to")
+        if not all(isinstance(v,str) for v in (f,p,t)) or f not in out or t not in out or t=="start" or p not in (("true","false") if out[f]["type"]=="condition" else ("next",)) or (f,p) in links:raise RuntimeError("Invalid connection")
+        links[f,p]=t
+    seen=set();stack=set()
+    def visit(n):
+        if n in stack:raise RuntimeError("Loops are not supported")
+        if n in seen:return
+        stack.add(n)
+        for (f,p),t in links.items():
+            if f==n:visit(t)
+        stack.remove(n);seen.add(n)
+    visit("start")
+    if len(seen)!=len(out):raise RuntimeError("Connect all blocks to the trigger")
+    if not any(n["type"] in ("reply","embed") for n in out.values()):raise RuntimeError("Add at least one reply block")
+    return {"nodes":list(out.values()),"edges":[{"from":f,"port":p,"to":t} for (f,p),t in links.items()]}
+def flow_for(spec):
+    if "flow" in spec:return spec["flow"]
+    return {"nodes":[{"id":"start","type":"trigger","x":300,"y":50},{"id":"legacy","type":"embed" if spec.get("embed") else "reply","x":300,"y":210,"text":spec.get("message",""),"color":spec.get("color","d4af52")}],"edges":[{"from":"start","port":"next","to":"legacy"}]}
 def selftest():
     assert validate({"version":1,"role_levels":RANKS,"members":[{"discord_id":"123456789012345678","rank":"Cadet","level":0}]})=={123456789012345678:"Cadet"}
     try:validate({"version":1,"role_levels":{},"members":[]})
@@ -77,6 +130,10 @@ def selftest():
     else:raise AssertionError("Invalid schema accepted")
     assert len(RANKS)==12 and sum(map(len,CHANNELS.values()))==17
     assert len(digest("test"))==64
+    assert len(validate_flow(flow_for({"message":"hello"}))["nodes"])==2
+    try:validate_flow({"nodes":[{"id":"start","type":"trigger"}],"edges":[]})
+    except RuntimeError:pass
+    else:raise AssertionError("Empty workflow published")
     assert generated_name("MDPD | Cadet") and not generated_name("Cadet")
     assert rank_name("Police Officer")=="Officer" and rank_name("MDPD | Officer") is None
 
@@ -104,8 +161,8 @@ class Control(commands.Bot):
         for name,spec in self.custom.items():self.install_custom(name,spec)
     async def start_web(self):
         self.portal_http=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-        app=web.Application(client_max_size=8192,middlewares=[self.security])
-        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.get("/tools",self.tools_page),web.post("/tools",self.tools_action),web.get("/discord/login",self.oauth_start),web.get("/discord/callback",self.oauth_callback),web.post("/login",self.dashboard_login),web.post("/admin",self.action)])
+        app=web.Application(client_max_size=262144,middlewares=[self.security])
+        app.add_routes([web.get("/",self.home),web.get("/health",self.health),web.get("/builder.js",self.builder_script),web.get("/tools",self.tools_page),web.post("/tools",self.tools_action),web.get("/discord/login",self.oauth_start),web.get("/discord/callback",self.oauth_callback),web.post("/login",self.dashboard_login),web.post("/admin",self.action)])
         self.runner=web.AppRunner(app,access_log=None);await self.runner.setup()
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
         LOG.info("Control center HTTP listener started")
@@ -149,7 +206,7 @@ class Control(commands.Bot):
         except web.HTTPException as e:r=e
         except Exception:
             LOG.exception("Dashboard request failed");r=response("<h1>Request failed</h1><p>Try again or check Railway logs.</p>",500)
-        r.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; img-src https://cdn.discordapp.com https://media.discordapp.net; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'","X-Frame-Options":"DENY"})
+        r.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; img-src https://cdn.discordapp.com https://media.discordapp.net; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'","X-Frame-Options":"DENY"})
         return r
     def guild(self):
         g=self.get_guild(self.guild_id)
@@ -419,11 +476,31 @@ class Control(commands.Bot):
                 return await i.response.send_message("Staff access required.",ephemeral=True)
             if not i.channel or not i.channel.permissions_for(i.user).send_messages:
                 return await i.response.send_message("You cannot send messages here.",ephemeral=True)
-            msg=spec["message"].replace("{user}",i.user.display_name).replace("{server}",i.guild.name)[:1900]
-            if spec["embed"]:
-                await i.response.send_message(embed=discord.Embed(description=msg,color=int(spec["color"],16)),ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
-            else:
-                await i.response.send_message(msg,ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
+            flow=flow_for(spec)
+            nodes={n["id"]:n for n in flow["nodes"]};links={(e["from"],e["port"]):e["to"] for e in flow["edges"]}
+            env={"user":i.user.display_name,"user_id":str(i.user.id),"server":i.guild.name}
+            def expand(s):return re.sub(r"\{([a-zA-Z][a-zA-Z0-9_]{0,31})\}",lambda m:str(env.get(m.group(1),m.group(0))),s)[:1800]
+            await i.response.defer(ephemeral=spec["private"],thinking=True)
+            node="start";sent=0;waited=0
+            try:
+                for _ in range(25):
+                    if not node:break
+                    n=nodes[node];kind=n["type"];port="next"
+                    if kind in ("reply","embed"):
+                        msg=expand(n["text"]) or " "
+                        if kind=="embed":await i.followup.send(embed=discord.Embed(description=msg,color=int(n["color"],16)),ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
+                        else:await i.followup.send(msg,ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
+                        sent+=1
+                    elif kind=="wait":
+                        waited+=n["seconds"]
+                        if waited>20:raise RuntimeError("Workflow wait limit reached")
+                        await asyncio.sleep(n["seconds"])
+                    elif kind=="set":env[n["key"]]=expand(n["value"])[:300]
+                    elif kind=="condition":port="true" if str(env.get(n["key"],""))==expand(n["value"]) else "false"
+                    node=links.get((node,port))
+                if not sent:await i.followup.send("Workflow completed.",ephemeral=True)
+            except (discord.HTTPException,RuntimeError,KeyError,ValueError):
+                await i.followup.send("Workflow stopped. Contact an administrator.",ephemeral=True)
         self.tree.add_command(app_commands.Command(name=name,description=spec["description"],callback=run),guild=self.ref)
     async def tools_page(self,request):
         s=await self.session(request,False)
@@ -438,10 +515,20 @@ class Control(commands.Bot):
             opts="".join("<option value='"+str(c.id)+"'>"+escape("#"+c.name)+"</option>" for c in channels)
             return response("<h1>Support Tickets</h1><section class='card'><p>Submit a support request to a channel you can already access. Everyone with access to that channel may read it.</p><form method='post' action='/tools'>"+csrf+"<label>Destination channel<select name='channel' required>"+opts+"</select></label><label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='1800' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></section>")
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
-        body="<h1>Command Builder</h1><section class='card'><h2>1. Slash command trigger</h2><form method='post' action='/tools'>"+csrf+"<label>Command name<input name='name' placeholder='rules' maxlength='32' required></label><label>Description<input name='description' maxlength='100' required></label><h2>2. Response action</h2><label>Message<textarea name='message' maxlength='1800' required></textarea></label><p>Variables: {user}, {server}</p><label>Response type<select name='embed'><option value='yes'>Embed</option><option value='no'>Plain text</option></select></label><label>Embed color<input type='color' name='color' value='#d4af52'></label><h2>3. Access and visibility</h2><label>Access<select name='staff'><option value='yes'>Administrators</option><option value='no'>Everyone</option></select></label><label>Visibility<select name='private'><option value='yes'>Private response</option><option value='no'>Public response</option></select></label><button class='primary' name='action' value='publish'>Publish command</button></form></section><section class='card'><h2>Custom commands</h2>"
-        for name,spec in sorted(self.custom.items()):
-            body+="<div class='cmd'><div><strong>/"+escape(name)+"</strong><p>"+escape(spec["description"])+"</p></div><form method='post' action='/tools'>"+csrf+"<input type='hidden' name='name' value='"+escape(name,quote=True)+"'><button name='action' value='delete'>Delete</button></form></div>"
-        return response(body+"</section>")
+        editing=request.query.get("edit","")
+        spec=self.custom.get(editing,{})
+        flow=flow_for(spec) if spec else {"nodes":[{"id":"start","type":"trigger","x":330,"y":60}],"edges":[]}
+        data=escape(json.dumps(flow),quote=True)
+        body="<style>.studio{display:grid;grid-template-columns:220px minmax(400px,1fr) 240px;min-height:650px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#10251c}.studio aside{padding:14px;background:#163326}.studio button{min-height:34px;font-size:13px;padding:7px 10px}.studio label{font-size:12px}.studio input,.studio select{min-height:34px}.studio textarea{min-height:100px}.stage{overflow:auto;position:relative;height:650px;background:#10251c}.world{position:relative;width:4200px;height:4200px;background-image:radial-gradient(#627b5e 0.65px,transparent .65px);background-size:20px 20px}.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.node{position:absolute;width:206px;border:1px solid #708c68;border-radius:9px;background:#234534;box-shadow:0 8px 20px #0005;z-index:2}.node.selected{outline:2px solid #d4af52}.nodehead{padding:12px;cursor:grab;touch-action:none;font-weight:700}.nodebody{padding:0 12px 10px;font-size:12px;overflow:hidden;max-height:64px}.ports{display:flex;justify-content:space-around;padding:5px;gap:3px}.ports button{min-height:26px;padding:4px 8px;border-radius:14px;font-size:11px}.block{width:100%;text-align:left;justify-content:flex-start;margin:5px 0}.studio .muted{font-size:12px}main:has(.studio){max-width:1600px}.studio input,.studio textarea{width:100%}@media(max-width:850px){.studio{grid-template-columns:160px minmax(300px,1fr)}.inspector{grid-column:1/-1}}@media(max-width:550px){.studio{display:block}.stage{height:460px}.studio aside{padding:10px}.library{display:flex;flex-wrap:wrap;gap:4px}.block{width:auto}}</style>"
+        body+="<div class='actions' style='justify-content:space-between;align-items:center'><div><h1>Command Builder</h1><p class='muted'>Visual workflow studio · "+("Editing /"+escape(editing) if spec else "New blank command")+"</p></div><a class='btn' href='/tools?tab=commands'>New command</a></div>"
+        body+="<form id='workflow-form' method='post' action='/tools'>"+csrf+"<input type='hidden' name='action' value='workflow'><input type='hidden' name='editing' value='"+escape(editing if spec else "",quote=True)+"'><input type='hidden' name='flow' id='flow' value='"+data+"'><div class='grid'><label>Command name<input name='name' required maxlength='32' placeholder='my-command' value='"+escape(editing if spec else "",quote=True)+"'"+(" readonly" if spec else "")+"></label><label>Description<input name='description' maxlength='100' required value='"+escape(spec.get("description",""),quote=True)+"'></label><label>Access<select name='staff'><option value='yes'>Administrators</option><option value='no'"+(" selected" if spec and not spec.get("staff") else "")+">Everyone</option></select></label><label>Response visibility<select name='private'><option value='yes'>Private</option><option value='no'"+(" selected" if spec and not spec.get("private") else "")+">Public</option></select></label></div>"
+        body+="<div class='actions' style='margin-bottom:12px'><button type='button' id='undo'>Undo</button><button type='button' id='redo'>Redo</button><button type='button' id='reset-view'>Reset view</button><button type='button' id='validate'>Check workflow</button><span id='status' role='status' class='muted'>Start by adding an action</span><button class='primary' type='submit'>Save &amp; publish command</button></div>"
+        body+="<div class='studio'><aside><h2>Blocks</h2><p class='muted'>Drag a block onto the canvas or tap to add. Connect an output to another block's input.</p><input id='block-search' placeholder='Search blocks' aria-label='Search blocks'><div class='library' id='library'><small>Actions</small><button class='block' type='button' data-type='reply' draggable='true'>Text reply</button><button class='block' type='button' data-type='embed' draggable='true'>Embed reply</button><button class='block' type='button' data-type='wait' draggable='true'>Wait</button><button class='block' type='button' data-type='set' draggable='true'>Set variable</button><small>Conditions</small><button class='block' type='button' data-type='condition' draggable='true'>If / else</button></div></aside><div class='stage' id='stage'><div class='world' id='world'><svg class='wires' id='wires' xmlns='http://www.w3.org/2000/svg'></svg><div id='nodes'></div></div></div><aside class='inspector'><h2>Properties</h2><div id='properties'><p class='muted'>Select a block to edit it.</p></div><p class='muted'>Variables: {user}, {user_id}, {server}</p></aside></div></form><section class='card' style='margin-top:20px'><h2>Published commands</h2>"
+        for name,item in sorted(self.custom.items()):
+            body+="<div class='cmd'><div><strong>/"+escape(name)+"</strong><p>"+escape(item["description"])+"</p></div><div class='actions'><a class='btn' href='/tools?tab=commands&amp;edit="+escape(name,quote=True)+"'>Edit flow</a><form method='post' action='/tools'>"+csrf+"<input type='hidden' name='name' value='"+escape(name,quote=True)+"'><button name='action' value='delete'>Delete</button></form></div></div>"
+        return response(body+"</section><script src='/builder.js' defer></script>")
+    async def builder_script(self,request):
+        return web.Response(text=Path(__file__).with_name("builder.js").read_text(),content_type="application/javascript")
     async def tools_action(self,request):
         s=await self.session(request,False)
         if not s:return response("<h1>Sign in required</h1>",403)
@@ -467,7 +554,16 @@ class Control(commands.Bot):
             if not re.fullmatch(r"[a-z0-9_-]{1,32}",name) or name in {x[0] for x in COMMANDS}:raise RuntimeError("Invalid or reserved command name")
             async with self.custom_lock:
                 previous=dict(self.custom)
-                if action=="publish":
+                if action=="workflow":
+                    editing=str(d.get("editing",""))
+                    if (name in self.custom and editing!=name) or (name not in self.custom and (editing or len(self.custom)>=50)):raise RuntimeError("Command exists or limit reached")
+                    description=str(d.get("description","")).strip()
+                    if not 1<=len(description)<=100:raise RuntimeError("Enter a command description")
+                    flow=validate_flow(json.loads(str(d.get("flow",""))))
+                    spec={"description":description,"flow":flow,"staff":d.get("staff")!="no","private":d.get("private")!="no"}
+                    if name in self.custom:self.tree.remove_command(name,guild=self.ref)
+                    self.install_custom(name,spec);self.custom[name]=spec
+                elif action=="publish":
                     if name in self.custom or len(self.custom)>=50:raise RuntimeError("Command already exists or limit reached")
                     description=str(d.get("description","")).strip();message=str(d.get("message","")).strip();color=str(d.get("color","")).lstrip("#")
                     if not 1<=len(description)<=100 or not 1<=len(message)<=1800 or not re.fullmatch(r"[0-9a-fA-F]{6}",color):raise RuntimeError("Invalid command fields")
