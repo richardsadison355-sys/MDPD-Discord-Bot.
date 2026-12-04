@@ -25,7 +25,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+","Assign an existing role"),("unrole","Captain+","Remove an existing role"),("say","Captain+","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+","Send a branded direct message to a member")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+","Assign an existing role"),("unrole","Captain+","Remove an existing role"),("say","Captain+","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -655,17 +655,19 @@ class Control(commands.Bot):
             return web.HTTPSeeOther("/tools?tab=commands")
         except (RuntimeError,ValueError,discord.HTTPException) as e:
             return response("<h1>Operation failed</h1><p>"+escape(str(e) if isinstance(e,RuntimeError) else "Check channel access and bot permissions.")+"</p><a href='/tools'>Return</a>",400)
-    async def captain_actor(self,i):
+    async def captain_actor(self,i,allow_administrator=False):
         g=self.guild()
         if i.guild_id!=g.id or not isinstance(i.user,discord.Member):raise RuntimeError("Use this command in the MDPD server.")
         try:
             actor=await g.fetch_member(i.user.id)
+            if actor.bot or actor.pending:raise RuntimeError("Server membership must be complete.")
+            if allow_administrator and actor.guild_permissions.administrator:return actor
             data=await self.binding_data()
             ids={str(r.id) for r in actor.roles if not r.managed and not r.is_default() and not generated_name(r.name)}
             level=max((RANKS[r["rank"]] for r in data["roles"] if r.get("id") in ids and r.get("rank") in RANKS),default=-1)
         except (discord.HTTPException,RuntimeError,KeyError,TypeError,ValueError):
             raise RuntimeError("Unable to verify your department rank. Try again later.") from None
-        if actor.bot or actor.pending or level<RANKS["Captain"]:raise RuntimeError("Captain or higher is required to use this command.")
+        if actor.bot or actor.pending or level<RANKS["Captain"]:raise RuntimeError("Captain+ or Discord Administrator is required." if allow_administrator else "Captain or higher is required to use this command.")
         return actor
     def moderation_guard(self,i,permission,user=None,role=None,captain_actor=None):
         g=self.guild();actor=captain_actor or i.user
@@ -798,7 +800,7 @@ class Control(commands.Bot):
             if author not in authors:return await i.response.send_message("Invalid author selection.",ephemeral=True)
             await i.response.defer(ephemeral=True,thinking=True)
             try:
-                await self.captain_actor(i)
+                await self.captain_actor(i,allow_administrator=True)
                 g=self.guild()
                 if user.guild.id!=g.id or user.bot:raise RuntimeError("Select a human member of this server.")
                 if not message.strip() or len(message)>(3900 if embed else 1800):raise RuntimeError("Message is empty or too long.")
