@@ -289,5 +289,11 @@ class Control(commands.Bot):
 
 if __name__=="__main__":
     import sys
-    if "--self-test" in sys.argv:selftest();print("Bot self-test passed")
+    if "--self-test" in sys.argv:
+        selftest()
+        os.environ.setdefault("DISCORD_GUILD_ID","123456789012345678")
+        instance=Control()
+        assert instance.http is not None and instance.portal_http is None
+        assert len(instance.tree.get_commands(guild=instance.ref))==len(COMMANDS)
+        print("Bot self-test passed")
     else:Control().run(os.environ["DISCORD_BOT_TOKEN"],log_handler=None)
