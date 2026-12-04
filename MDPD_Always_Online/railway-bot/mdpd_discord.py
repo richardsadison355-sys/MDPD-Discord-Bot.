@@ -76,7 +76,11 @@ class Control(commands.Bot):
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
         LOG.info("Control center HTTP listener started")
     async def setup_hook(self):
-        await self.tree.sync(guild=self.ref)
+        try:
+            await self.tree.sync(guild=self.ref)
+        except discord.HTTPException as exc:
+            self.last="Command registration failed: HTTP "+str(exc.status)
+            LOG.warning("%s",self.last)
         self.periodic.change_interval(seconds=self.settings["interval"]);self.periodic.start()
     async def close(self):
         self.periodic.cancel()
@@ -191,15 +195,18 @@ class Control(commands.Bot):
             return s if self.admin(m) else None
         except (discord.HTTPException,RuntimeError):return None
     async def health(self,request):
-        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready()},status=200)
+        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready() and self.get_guild(self.guild_id) is not None},headers={"Access-Control-Allow-Origin":"*"},status=200)
     async def home(self,request):
         s=await self.session(request)
         online=self.is_ready() and self.get_guild(self.guild_id) is not None
         invite=""
-        if self.application_id:
-            url="https://discord.com/oauth2/authorize?"+urlencode({"client_id":self.application_id,"scope":"bot applications.commands","permissions":str(discord.Permissions(manage_roles=True,manage_channels=True,view_channel=True,send_messages=True,read_message_history=True).value),"guild_id":self.guild_id,"disable_guild_select":"true"})
+        client_id=self.application_id or os.getenv("DISCORD_CLIENT_ID","")
+        if client_id and str(client_id).isdigit():
+            url="https://discord.com/oauth2/authorize?"+urlencode({"client_id":client_id,"scope":"bot applications.commands","permissions":str(discord.Permissions(manage_roles=True,manage_channels=True,view_channel=True,send_messages=True,read_message_history=True).value),"guild_id":self.guild_id,"disable_guild_select":"true"})
             invite="<a class='btn primary' href='"+escape(url,quote=True)+"'>Invite bot to Discord</a>"
         body="<div class='eyebrow'>BOT OPERATIONS / LIVE CONTROL</div><h1>Your department.<br>Your bot.</h1><p class='muted'>Manage the MDPD Discord integration from any device.</p><div class='actions'>"+invite+"<a class='btn' href='"+PORTAL+"'>Personnel portal</a></div><div class='grid'><section class='card'><small>DISCORD CONNECTION</small><div class='metric "+("ok" if online else "warn")+"'>"+("Online" if online else "Offline / connecting")+"</div></section><section class='card'><small>SLASH COMMANDS</small><div class='metric'>"+str(len(COMMANDS))+"</div></section><section class='card'><small>DEPARTMENT RANKS</small><div class='metric'>12</div></section></div>"
+        if not online:
+            body+="<p class=\'notice\'>"+escape(self.last if self.last.startswith(("Discord startup","Command registration")) else "Discord connection not ready. Check bot token, server membership and Server Members Intent.")+"</p>"
         if s:
             csrf="<input type='hidden' name='csrf' value='"+escape(s[2],quote=True)+"'>"
             selected=lambda v:" selected" if self.settings["enabled"]==v else ""
