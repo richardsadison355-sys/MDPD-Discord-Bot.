@@ -805,7 +805,7 @@ class Control(commands.Bot):
                 author_label=i.user.display_name if author=="self" else authors[author]
                 if icon:brand.set_author(name=author_label,icon_url=str(icon.with_size(128)))
                 else:brand.set_author(name=author_label)
-                brand.set_footer(text=g.name[:100]+" | Sent by "+i.user.display_name[:80]+" ("+str(i.user.id)+")")
+                brand.set_footer(text=g.name[:100]+" | "+author_label[:100])
                 if embed:
                     brand.description=message
                     await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
