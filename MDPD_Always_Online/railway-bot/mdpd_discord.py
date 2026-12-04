@@ -116,10 +116,24 @@ class Control(commands.Bot):
         try:
             d=validate(await self.api("roster"));self.count=len(d);self.last="Connected";return d
         except RuntimeError as e:self.last=str(e);raise
-    def role_map(self,g,required=True):
+    async def bindings(self):
+        data=await self.api("bindings")
+        if data.get("version")!=1 or data.get("guild_id")!=str(self.guild_id) or data.get("role_levels")!=RANKS or not isinstance(data.get("bindings"),dict):raise RuntimeError("Portal role binding schema mismatch")
+        out=data["bindings"]
+        if any(rank not in RANKS or not isinstance(rid,str) or not re.fullmatch(r"[0-9]{15,22}",rid) for rank,rid in out.items()) or len(set(out.values()))!=len(out):raise RuntimeError("Invalid role bindings")
+        return out
+    def role_map(self,g,required=True,bound=None):
+        bound=bound or {}
         out={}
         for rank in RANKS:
-            found=[r for r in g.roles if r.name==PREFIX+rank]
+            if rank in bound:
+                found=[r for r in g.roles if str(r.id)==bound[rank]]
+                if not found:raise RuntimeError("Bound role no longer exists: "+rank)
+                r=found[0]
+                # Existing powerful roles can verify access but must never be auto-assigned.
+                if r.managed or r.is_default() or r>=g.me.top_role or r.permissions.value!=0:continue
+            else:
+                found=[r for r in g.roles if r.name==PREFIX+rank and str(r.id) not in bound.values()]
             if len(found)>1:raise RuntimeError("Duplicate managed rank: "+rank)
             if not found:
                 if required:raise RuntimeError("Run /setup first")
@@ -132,9 +146,9 @@ class Control(commands.Bot):
         async with self.lock:
             g=self.guild()
             if not g.me.guild_permissions.manage_roles or not g.me.guild_permissions.manage_channels:raise RuntimeError("Bot requires Manage Roles and Manage Channels")
-            roles=self.role_map(g,False)
+            bound=await self.bindings();roles=self.role_map(g,False,bound)
             for rank in RANKS:
-                if rank not in roles:roles[rank]=await g.create_role(name=PREFIX+rank,permissions=discord.Permissions.none(),reason="MDPD bot setup")
+                if rank not in roles and rank not in bound:roles[rank]=await g.create_role(name=PREFIX+rank,permissions=discord.Permissions.none(),reason="MDPD bot setup")
             made=0
             for category,channels in CHANNELS.items():
                 matches=[c for c in g.categories if c.name==PREFIX+category]
@@ -152,15 +166,16 @@ class Control(commands.Bot):
             return "Setup complete. "+str(made)+" new channels; existing channels preserved."
     async def sync(self):
         async with self.lock:
-            g=self.guild();desired=await self.snapshot();roles=self.role_map(g)
+            g=self.guild();desired=await self.snapshot();bound=await self.bindings();roles=self.role_map(g,False,bound)
             if not desired:
                 self.last_sync="Empty roster: no roles changed";return self.last_sync
             if not g.me.guild_permissions.manage_roles:raise RuntimeError("Bot requires Manage Roles")
             members=[m async for m in g.fetch_members(limit=None)]
             managed=set(roles.values());changed=failed=0
             for m in members:
-                if m.bot:continue
-                target=roles[desired[m.id]] if m.id in desired else None
+                if m.bot or m.id not in desired:continue
+                target=roles.get(desired[m.id])
+                if target is None:continue
                 current=managed.intersection(m.roles)
                 if target in current and len(current)==1:continue
                 if not current and target is None:continue
@@ -199,6 +214,24 @@ class Control(commands.Bot):
         except (discord.HTTPException,RuntimeError):return None
     async def health(self,request):
         return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready() and self.get_guild(self.guild_id) is not None},headers={"Access-Control-Allow-Origin":"*"},status=200)
+    async def binding_panel(self,csrf,actor):
+        try:
+            g=self.guild();bound=await self.bindings();editable=actor==g.owner_id
+            body="<section class='card'><h2>Website role bindings</h2><p class='muted'>Bind each website rank to an existing Discord role. Its website permissions come from the rank level; Discord permissions are preserved. Roles with guild-level permissions or above the bot are verification-only. Only the Discord server owner can save bindings.</p>"
+            for rank,level in RANKS.items():
+                chosen=bound.get(rank,"")
+                current=g.get_role(int(chosen)) if chosen else None
+                options="<option value=''>Automatic rank name</option>"
+                for r in sorted(g.roles,key=lambda r:r.position,reverse=True):
+                    if r.is_default() or r.managed:continue
+                    selected=" selected" if str(r.id)==chosen else ""
+                    perm=", ".join(k.replace("_"," ") for k,v in r.permissions if v) or "No guild permissions"
+                    mode="Verification only" if r>=g.me.top_role or r.permissions.value else "Sync eligible"
+                    options+="<option value='"+str(r.id)+"'"+selected+">"+escape(r.name+" · "+mode+" · "+perm)+"</option>"
+                body+="<div class='cmd'><div><strong>"+escape(rank)+"</strong><div class='muted'>Website permission level "+str(level)+" · "+escape(current.name if current else ("Missing bound role" if chosen else "Automatic"))+"</div></div></div>"
+                if editable:body+="<form method='post' action='/admin'>"+csrf+"<input type='hidden' name='rank' value='"+escape(rank,quote=True)+"'><label>Discord role<select name='role_id'>"+options+"</select></label><button name='action' value='bind'>Save binding</button></form>"
+            return body+"</section>"
+        except (RuntimeError,discord.HTTPException):return "<section class='card'><h2>Website role bindings</h2><p>Cannot load server roles or portal bindings. Check both services are online.</p></section>"
     async def home(self,request):
         s=await self.session(request)
         online=self.is_ready() and self.get_guild(self.guild_id) is not None
@@ -214,6 +247,7 @@ class Control(commands.Bot):
             csrf="<input type='hidden' name='csrf' value='"+escape(s[2],quote=True)+"'>"
             selected=lambda v:" selected" if self.settings["enabled"]==v else ""
             body+="<section class='card'><h2>Administrator controls</h2><p>Portal: "+escape(self.last)+" · Linked personnel: "+escape(str(self.count) if self.count is not None else "Not checked")+"</p><p>Last sync: "+escape(self.last_sync)+"</p><form method='post' action='/admin'>"+csrf+"<label>Automatic rank sync<select name='enabled'><option value='yes'"+selected(True)+">Enabled</option><option value='no'"+selected(False)+">Paused</option></select></label><label>Sync interval (seconds)<input name='interval' type='number' min='30' max='900' required value='"+str(self.settings["interval"])+"'></label><label>Bot activity<input name='presence' maxlength='80' required value='"+escape(self.settings["presence"],quote=True)+"'></label><button class='primary' name='action' value='save'>Save settings</button></form><p class='muted'>Settings persist during this deployment; a new container resets them unless persistent storage is attached.</p><form method='post' action='/admin' class='actions'>"+csrf+"<button name='action' value='test'>Test portal</button><button name='action' value='sync'>Sync now</button><button name='action' value='setup'>Create missing roles &amp; channels</button><button name='action' value='logout'>Sign out</button></form></section>"
+            body+=await self.binding_panel(csrf,s[0])
         else:
             body+="<section class='card'><h2>Administrator sign in</h2><p>Run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
         body+="<section class='card'><h2>Command directory</h2>"+''.join("<div class='cmd'><div><code>/"+n+"</code><div class='muted'>"+escape(d)+"</div></div><span class='tag'>"+a+"</span></div>" for n,a,d in COMMANDS)+"</section><section class='card'><h2>Link your personnel account</h2><p>Run <code>/mdpd-link</code>, sign into the personnel portal and enter your private verification code.</p><a class='btn' href='"+PORTAL+"/discord-link'>Link account</a></section>"
@@ -247,6 +281,18 @@ class Control(commands.Bot):
             elif action=="test":message=f"Portal connected. {len(await self.snapshot())} linked personnel."
             elif action=="sync":message=await self.sync()
             elif action=="setup":message=await self.setup()
+            elif action=="bind":
+                g=self.guild()
+                if s[0]!=g.owner_id:raise RuntimeError("Only the Discord server owner may change role bindings")
+                rank=str(d.get("rank",""));rid=str(d.get("role_id",""))
+                if rank not in RANKS:raise RuntimeError("Invalid website rank")
+                if rid:
+                    if not re.fullmatch(r"[0-9]{15,22}",rid):raise RuntimeError("Invalid Discord role")
+                    r=g.get_role(int(rid))
+                    if not r or r.managed or r.is_default():raise RuntimeError("Role unavailable or managed")
+                async with self.lock:
+                    await self.api("bindings",{"rank":rank,"role_id":rid,"actor":str(s[0]),"guild_id":str(self.guild_id)})
+                message="Role binding saved. Website permissions use the selected rank; Discord permissions were not modified."
             else:raise RuntimeError("Unknown action")
         except (RuntimeError,ValueError,discord.HTTPException) as e:
             message=str(e) if isinstance(e,RuntimeError) else "Action failed; check settings and bot permissions."
