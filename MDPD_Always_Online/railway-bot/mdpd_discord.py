@@ -63,7 +63,7 @@ class Control(commands.Bot):
     def __init__(self):
         intents=discord.Intents.default();intents.members=True
         super().__init__(command_prefix="!",intents=intents,help_command=None,allowed_mentions=discord.AllowedMentions.none())
-        self.guild_id=int(os.environ["DISCORD_GUILD_ID"]);self.admin_id=int(os.getenv("DISCORD_ADMIN_ROLE_ID","0") or "0")
+        self.guild_id=int(os.getenv("DISCORD_GUILD_ID","0") or "0");self.admin_id=int(os.getenv("DISCORD_ADMIN_ROLE_ID","0") or "0")
         self.ref=discord.Object(id=self.guild_id);self.settings=load_settings()
         self.lock=asyncio.Lock();self.codes={};self.sessions={};self.attempts=[]
         self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
@@ -180,6 +180,8 @@ class Control(commands.Bot):
     @periodic.before_loop
     async def before_periodic(self):await self.wait_until_ready()
     def dashboard_url(self):
+        render_url=os.getenv("RENDER_EXTERNAL_URL","").strip()
+        if re.fullmatch(r"https://[a-zA-Z0-9.-]+",render_url):return render_url
         d=os.getenv("RAILWAY_PUBLIC_DOMAIN","").strip()
         return "https://"+d if re.fullmatch(r"[a-zA-Z0-9.-]+",d) else ""
     def clean(self):
@@ -309,7 +311,11 @@ if __name__=="__main__":
             bot=Control()
             await bot.start_web()
             try:
-                await bot.start(os.environ["DISCORD_BOT_TOKEN"])
+                if not os.getenv("DISCORD_BOT_TOKEN") or not bot.guild_id:
+                    LOG.info("Setup required: add Discord bot token and guild ID in hosting environment")
+                    await asyncio.Event().wait()
+                else:
+                    await bot.start(os.environ["DISCORD_BOT_TOKEN"])
             except Exception as exc:
                 LOG.error("Discord startup failed: %s",type(exc).__name__)
                 bot.last="Discord startup failed: "+type(exc).__name__
