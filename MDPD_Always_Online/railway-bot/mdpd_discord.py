@@ -2,6 +2,8 @@
 import asyncio, os, time, secrets, hashlib, hmac, logging, json, re
 from html import escape
 from datetime import timedelta
+from contextvars import ContextVar
+PROFILE=ContextVar('dashboard_profile',default=None)
 from discord import app_commands
 from pathlib import Path
 from urllib.parse import urlencode
@@ -74,7 +76,7 @@ def validate_flow(raw):
     if not isinstance(raw,dict):raise RuntimeError("Invalid workflow")
     nodes=raw.get("nodes");edges=raw.get("edges")
     if not isinstance(nodes,list) or not isinstance(edges,list) or not 2<=len(nodes)<=25 or len(edges)>48:raise RuntimeError("Add at least one action; maximum 24 blocks")
-    out={};links={};types={"trigger","reply","embed","wait","set","condition"}
+    out={};links={};types={"trigger","reply","embed","wait","set","condition","dm","channel","ticket","ban","kick","timeout","role","unrole","has_role","member_info","website","stop"}
     for n in nodes:
         if not isinstance(n,dict):raise RuntimeError("Invalid block")
         ident=n.get("id");kind=n.get("type")
@@ -84,14 +86,30 @@ def validate_flow(raw):
             v=n.get(k,0)
             if type(v) not in (int,float) or not 0<=v<=4000:raise RuntimeError("Invalid block position")
             q[k]=int(v)
-        if kind in ("reply","embed"):
+        if kind in ("reply","embed","dm","channel","ticket"):
             msg=n.get("text","")
             if not isinstance(msg,str) or not 1<=len(msg.strip())<=1800:raise RuntimeError("Enter a message in every reply block")
             q["text"]=msg
             color=n.get("color","d4af52")
             if not isinstance(color,str) or not re.fullmatch(r"[a-fA-F0-9]{6}",color):raise RuntimeError("Invalid embed color")
             q["color"]=color
-        elif kind=="wait":
+        if kind in ("channel","ticket"):
+            cid=n.get("channel","")
+            if not isinstance(cid,str) or not re.fullmatch(r"[0-9]{15,22}",cid):raise RuntimeError("Choose a destination channel")
+            q["channel"]=cid
+        if kind in ("ban","kick","timeout"):
+            reason=n.get("reason","")
+            if not isinstance(reason,str) or len(reason)>300:raise RuntimeError("Invalid moderation reason")
+            q["reason"]=reason
+            if kind=="timeout":
+                minutes=n.get("minutes",5)
+                if type(minutes) is not int or not 0<=minutes<=40320:raise RuntimeError("Timeout must be 0–40320 minutes")
+                q["minutes"]=minutes
+        if kind in ("role","unrole","has_role"):
+            rid=n.get("role","")
+            if not isinstance(rid,str) or not re.fullmatch(r"[0-9]{15,22}",rid):raise RuntimeError("Choose a server role")
+            q["role"]=rid
+        if kind=="wait":
             v=n.get("seconds",1)
             if type(v) is not int or not 1<=v<=5:raise RuntimeError("Wait blocks must be 1–5 seconds")
             q["seconds"]=v
@@ -106,7 +124,7 @@ def validate_flow(raw):
     for e in edges:
         if not isinstance(e,dict):raise RuntimeError("Invalid connection")
         f=e.get("from");p=e.get("port");t=e.get("to")
-        if not all(isinstance(v,str) for v in (f,p,t)) or f not in out or t not in out or t=="start" or p not in (("true","false") if out[f]["type"]=="condition" else ("next",)) or (f,p) in links:raise RuntimeError("Invalid connection")
+        if not all(isinstance(v,str) for v in (f,p,t)) or f not in out or t not in out or t=="start" or p not in (("true","false") if out[f]["type"] in ("condition","has_role") else (() if out[f]["type"]=="stop" else ("next",))) or (f,p) in links:raise RuntimeError("Invalid connection")
         links[f,p]=t
     seen=set();stack=set()
     def visit(n):
@@ -118,7 +136,7 @@ def validate_flow(raw):
         stack.remove(n);seen.add(n)
     visit("start")
     if len(seen)!=len(out):raise RuntimeError("Connect all blocks to the trigger")
-    if not any(n["type"] in ("reply","embed") for n in out.values()):raise RuntimeError("Add at least one reply block")
+    if not any(n["type"] in ("reply","embed","dm","channel","ticket","ban","kick","timeout","role","unrole","member_info","website") for n in out.values()):raise RuntimeError("Add at least one executable action")
     return {"nodes":list(out.values()),"edges":[{"from":f,"port":p,"to":t} for (f,p),t in links.items()]}
 def flow_for(spec):
     if "flow" in spec:return spec["flow"]
@@ -144,7 +162,13 @@ def render(body,title="MDPD Bot Control Center"):
     logo=escape(BRAND_LOGO,quote=True)
     mark="<img src='"+logo+"' alt='MDPD ACRP police badge' width='76' height='76'>" if logo else "MDPD"
     favicon="<link rel='icon' href='"+logo+"'>" if logo else ""
-    return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>"+escape(title)+"</title>"+favicon+"<style>"+CSS+"</style></head><body><main><header><div class='brand'><div class='mark'>"+mark+"</div><div><strong>MIAMI-DADE POLICE DEPARTMENT</strong><small>Atlantic Coast Roleplay · Bot Control Center</small></div></div><a href='/'>Control center</a></header><nav class='actions' style='margin-bottom:24px'><a class='btn' href='/'>Dashboard</a><a class='btn' href='/tools?tab=roles'>Role Bindings</a><a class='btn' href='/tools?tab=tickets'>Support Tickets</a><a class='btn' href='/tools?tab=commands'>Command Builder</a><a class='btn' href='/tools?tab=settings'>Settings</a></nav>"+body+"<footer>MDPD ACRP · Roleplay community · Independent bot service</footer></main></body></html>"
+    profile=PROFILE.get()
+    account="<a class='btn primary' href='/discord/login'>Sign in with Discord</a>"
+    if profile:
+        member,csrf=profile
+        role="Server owner" if member.id==member.guild.owner_id else member.top_role.name
+        account="<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap'><img src='"+escape(str(member.display_avatar.with_size(64)),quote=True)+"' width='44' height='44' style='border-radius:50%' alt='Discord avatar'><div><strong>"+escape(member.display_name)+"</strong><small style='display:block'>"+escape(role)+"</small></div><form method='post' action='/tools'><input type='hidden' name='csrf' value='"+escape(csrf,quote=True)+"'><button name='action' value='signout'>Sign out</button></form></div>"
+    return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>"+escape(title)+"</title>"+favicon+"<style>"+CSS+"</style></head><body><main><header><div class='brand'><div class='mark'>"+mark+"</div><div><strong>MIAMI-DADE POLICE DEPARTMENT</strong><small>Atlantic Coast Roleplay · Bot Control Center</small></div></div>"+account+"</header><nav class='actions' style='margin-bottom:24px'><a class='btn' href='/'>Dashboard</a><a class='btn' href='/tools?tab=roles'>Role Bindings</a><a class='btn' href='/tools?tab=tickets'>Support Tickets</a><a class='btn' href='/tools?tab=commands'>Command Builder</a><a class='btn' href='/tools?tab=settings'>Settings</a></nav>"+body+"<footer>MDPD ACRP · Roleplay community · Independent bot service</footer></main></body></html>"
 def response(body,status=200):
     return web.Response(text=render(body),content_type="text/html",status=status)
 class Control(commands.Bot):
@@ -202,10 +226,16 @@ class Control(commands.Bot):
         except discord.HTTPException as exc:LOG.warning("Welcome message failed: HTTP %s",exc.status)
     @web.middleware
     async def security(self,request,handler):
-        try:r=await handler(request)
+        token=PROFILE.set(None)
+        try:
+            if request.path not in ("/health","/builder.js","/discord/callback","/discord/login"):
+                s=await self.session(request,False)
+                if s:PROFILE.set((request["verified_member"],s[2]))
+            r=await handler(request)
         except web.HTTPException as e:r=e
         except Exception:
             LOG.exception("Dashboard request failed");r=response("<h1>Request failed</h1><p>Try again or check Railway logs.</p>",500)
+        finally:PROFILE.reset(token)
         r.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; img-src https://cdn.discordapp.com https://media.discordapp.net; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'","X-Frame-Options":"DENY"})
         return r
     def guild(self):
@@ -325,8 +355,10 @@ class Control(commands.Bot):
         self.clean();s=self.sessions.get(digest(request.cookies.get("mdpd_control","")))
         if not s:return None
         try:
-            m=await self.guild().fetch_member(s[0])
-            return s if (self.admin(m) if admin else not m.bot and not m.pending) else None
+            m=request.get("verified_member") or await self.guild().fetch_member(s[0])
+            if m.id!=s[0] or m.bot or m.pending:return None
+            request["verified_member"]=m
+            return s if (self.admin(m) if admin else True) else None
         except (discord.HTTPException,RuntimeError):return None
     async def health(self,request):
         return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready() and self.get_guild(self.guild_id) is not None},headers={"Access-Control-Allow-Origin":"*"},status=200)
@@ -383,7 +415,7 @@ class Control(commands.Bot):
         elif member_session:
             body+="<section class='card'><h2>Member dashboard</h2><a class='btn primary' href='/tools?tab=tickets'>Create support ticket</a></section>"
         else:
-            body+="<section class='card'><h2>Discord sign in</h2><a class='btn primary' href='/discord/login'>Sign in with Discord</a><p>Alternatively, run <code>/dashboard</code> in your MDPD Discord server to receive a private, single-use login code. No password or bot token required.</p><form method='post' action='/login'><label>Private login code<input name='code' autocomplete='one-time-code' maxlength='64' required></label><button class='primary'>Sign in</button></form></section>"
+            body+="<p class='notice'>Sign in using the Discord button at the top to access your dashboard.</p>"
         body+="<section class='card'><h2>Command directory</h2>"+''.join("<div class='cmd'><div><code>/"+n+"</code><div class='muted'>"+escape(d)+"</div></div><span class='tag'>"+a+"</span></div>" for n,a,d in COMMANDS)+"</section><section class='card'><h2>Link your personnel account</h2><p>Run <code>/mdpd-link</code>, sign into the personnel portal and enter your private verification code.</p><a class='btn' href='"+PORTAL+"/discord-link'>Link account</a></section>"
         return response(body)
     def oauth_config(self):
@@ -469,16 +501,19 @@ class Control(commands.Bot):
         LOG.info("Dashboard action %s by authorized administrator",action)
         return response("<section class='card'><h1>Operation result</h1><p class='notice'>" +escape(message).replace('\n','<br>')+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
     def install_custom(self,name,spec):
-        async def run(i:discord.Interaction):
+        flow=flow_for(spec)
+        requires_target=any(n["type"] in ("ban","kick","timeout","role","unrole") for n in flow["nodes"])
+        async def run(i:discord.Interaction,target:discord.Member=None,input_text:str=""):
             if i.guild_id!=self.guild_id or not isinstance(i.user,discord.Member):
                 return await i.response.send_message("Use this command in the server.",ephemeral=True)
             if spec["staff"] and not self.admin(i.user):
                 return await i.response.send_message("Staff access required.",ephemeral=True)
             if not i.channel or not i.channel.permissions_for(i.user).send_messages:
                 return await i.response.send_message("You cannot send messages here.",ephemeral=True)
-            flow=flow_for(spec)
+            if requires_target and (target is None or not self.admin(i.user)):
+                return await i.response.send_message("Administrator access and a target member are required.",ephemeral=True)
             nodes={n["id"]:n for n in flow["nodes"]};links={(e["from"],e["port"]):e["to"] for e in flow["edges"]}
-            env={"user":i.user.display_name,"user_id":str(i.user.id),"server":i.guild.name}
+            env={"user":i.user.display_name,"user_id":str(i.user.id),"server":i.guild.name,"input":input_text[:1000]}
             def expand(s):return re.sub(r"\{([a-zA-Z][a-zA-Z0-9_]{0,31})\}",lambda m:str(env.get(m.group(1),m.group(0))),s)[:1800]
             await i.response.defer(ephemeral=spec["private"],thinking=True)
             node="start";sent=0;waited=0
@@ -491,6 +526,38 @@ class Control(commands.Bot):
                         if kind=="embed":await i.followup.send(embed=discord.Embed(description=msg,color=int(n["color"],16)),ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
                         else:await i.followup.send(msg,ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
                         sent+=1
+                    elif kind=="dm":
+                        await i.user.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
+                    elif kind in ("channel","ticket"):
+                        g=self.guild();c=g.get_channel(int(n["channel"]));actor=await g.fetch_member(i.user.id)
+                        if not isinstance(c,discord.TextChannel) or not c.permissions_for(actor).view_channel or not c.permissions_for(actor).send_messages or not c.permissions_for(g.me).view_channel or not c.permissions_for(g.me).send_messages:raise RuntimeError("Destination access denied")
+                        if kind=="ticket":
+                            if not c.permissions_for(g.me).embed_links:raise RuntimeError("Missing Embed Links")
+                            ref=secrets.token_hex(5).upper()
+                            e=discord.Embed(title="Support ticket "+ref,description=expand(n["text"]),color=int(n["color"],16));e.add_field(name="Submitted by",value=str(actor.id))
+                            await c.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                        else:await c.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
+                    elif kind in ("ban","kick","timeout","role","unrole"):
+                        g=self.guild();target=await g.fetch_member(target.id);actor=await g.fetch_member(i.user.id)
+                        if not self.admin(actor):raise RuntimeError("Administrator access required")
+                        permission={"ban":"ban_members","kick":"kick_members","timeout":"moderate_members","role":"manage_roles","unrole":"manage_roles"}[kind]
+                        from types import SimpleNamespace
+                        role=g.get_role(int(n["role"])) if kind in ("role","unrole") else None
+                        if kind in ("role","unrole") and not role:raise RuntimeError("Role unavailable")
+                        self.moderation_guard(SimpleNamespace(user=actor,guild_id=g.id),permission,target,role)
+                        reason=("Workflow by "+str(actor.id)+": "+n.get("reason",""))[:500]
+                        if kind=="ban":await target.ban(reason=reason,delete_message_seconds=0)
+                        elif kind=="kick":await target.kick(reason=reason)
+                        elif kind=="timeout":await target.timeout(timedelta(minutes=n["minutes"]) if n["minutes"] else None,reason=reason)
+                        elif kind=="role":await target.add_roles(role,reason=reason)
+                        else:await target.remove_roles(role,reason=reason)
+                    elif kind=="has_role":
+                        actor=await self.guild().fetch_member(i.user.id);port="true" if any(str(r.id)==n["role"] for r in actor.roles) else "false"
+                    elif kind=="member_info":
+                        await i.followup.send("User: "+i.user.display_name+"\nDiscord ID: "+str(i.user.id)+"\nHighest role: "+i.user.top_role.name,ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none());sent+=1
+                    elif kind=="website":
+                        await i.followup.send(PORTAL,ephemeral=spec["private"]);sent+=1
+                    elif kind=="stop":break
                     elif kind=="wait":
                         waited+=n["seconds"]
                         if waited>20:raise RuntimeError("Workflow wait limit reached")
@@ -504,7 +571,7 @@ class Control(commands.Bot):
         self.tree.add_command(app_commands.Command(name=name,description=spec["description"],callback=run),guild=self.ref)
     async def tools_page(self,request):
         s=await self.session(request,False)
-        if not s:return response("<h1>Sign in required</h1><a class='btn primary' href='/discord/login'>Sign in with Discord</a>",403)
+        if not s:return response("<h1>Sign in required</h1><p>Use the Discord login at the top.</p>",403)
         m=await self.guild().fetch_member(s[0]);admin=self.admin(m)
         csrf="<input type='hidden' name='csrf' value='"+escape(s[2],quote=True)+"'>"
         tab=request.query.get("tab","tickets")
@@ -519,11 +586,12 @@ class Control(commands.Bot):
         spec=self.custom.get(editing,{})
         flow=flow_for(spec) if spec else {"nodes":[{"id":"start","type":"trigger","x":330,"y":60}],"edges":[]}
         data=escape(json.dumps(flow),quote=True)
+        catalog=escape(json.dumps({'roles':[{'id':str(r.id),'name':r.name} for r in m.guild.roles if not r.managed and not r.is_default()],'channels':[{'id':str(c.id),'name':c.name} for c in m.guild.text_channels if c.permissions_for(m).view_channel and c.permissions_for(m).send_messages]}),quote=True)
         body="<style>.studio{display:grid;grid-template-columns:220px minmax(400px,1fr) 240px;min-height:650px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#10251c}.studio aside{padding:14px;background:#163326}.studio button{min-height:34px;font-size:13px;padding:7px 10px}.studio label{font-size:12px}.studio input,.studio select{min-height:34px}.studio textarea{min-height:100px}.stage{overflow:auto;position:relative;height:650px;background:#10251c}.world{position:relative;width:4200px;height:4200px;background-image:radial-gradient(#627b5e 0.65px,transparent .65px);background-size:20px 20px}.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.node{position:absolute;width:206px;border:1px solid #708c68;border-radius:9px;background:#234534;box-shadow:0 8px 20px #0005;z-index:2}.node.selected{outline:2px solid #d4af52}.nodehead{padding:12px;cursor:grab;touch-action:none;font-weight:700}.nodebody{padding:0 12px 10px;font-size:12px;overflow:hidden;max-height:64px}.ports{display:flex;justify-content:space-around;padding:5px;gap:3px}.ports button{min-height:26px;padding:4px 8px;border-radius:14px;font-size:11px}.block{width:100%;text-align:left;justify-content:flex-start;margin:5px 0}.studio .muted{font-size:12px}main:has(.studio){max-width:1600px}.studio input,.studio textarea{width:100%}@media(max-width:850px){.studio{grid-template-columns:160px minmax(300px,1fr)}.inspector{grid-column:1/-1}}@media(max-width:550px){.studio{display:block}.stage{height:460px}.studio aside{padding:10px}.library{display:flex;flex-wrap:wrap;gap:4px}.block{width:auto}}</style>"
         body+="<div class='actions' style='justify-content:space-between;align-items:center'><div><h1>Command Builder</h1><p class='muted'>Visual workflow studio · "+("Editing /"+escape(editing) if spec else "New blank command")+"</p></div><a class='btn' href='/tools?tab=commands'>New command</a></div>"
-        body+="<form id='workflow-form' method='post' action='/tools'>"+csrf+"<input type='hidden' name='action' value='workflow'><input type='hidden' name='editing' value='"+escape(editing if spec else "",quote=True)+"'><input type='hidden' name='flow' id='flow' value='"+data+"'><div class='grid'><label>Command name<input name='name' required maxlength='32' placeholder='my-command' value='"+escape(editing if spec else "",quote=True)+"'"+(" readonly" if spec else "")+"></label><label>Description<input name='description' maxlength='100' required value='"+escape(spec.get("description",""),quote=True)+"'></label><label>Access<select name='staff'><option value='yes'>Administrators</option><option value='no'"+(" selected" if spec and not spec.get("staff") else "")+">Everyone</option></select></label><label>Response visibility<select name='private'><option value='yes'>Private</option><option value='no'"+(" selected" if spec and not spec.get("private") else "")+">Public</option></select></label></div>"
+        body+="<form id='workflow-form' method='post' action='/tools'>"+csrf+"<input type='hidden' name='action' value='workflow'><input type='hidden' name='editing' value='"+escape(editing if spec else "",quote=True)+"'><input type='hidden' name='flow' id='flow' value='"+data+"'><input type='hidden' id='catalog' value='"+catalog+"'><div class='grid'><label>Command name<input name='name' required maxlength='32' placeholder='my-command' value='"+escape(editing if spec else "",quote=True)+"'"+(" readonly" if spec else "")+"></label><label>Description<input name='description' maxlength='100' required value='"+escape(spec.get("description",""),quote=True)+"'></label><label>Access<select name='staff'><option value='yes'>Administrators</option><option value='no'"+(" selected" if spec and not spec.get("staff") else "")+">Everyone</option></select></label><label>Response visibility<select name='private'><option value='yes'>Private</option><option value='no'"+(" selected" if spec and not spec.get("private") else "")+">Public</option></select></label></div>"
         body+="<div class='actions' style='margin-bottom:12px'><button type='button' id='undo'>Undo</button><button type='button' id='redo'>Redo</button><button type='button' id='reset-view'>Reset view</button><button type='button' id='validate'>Check workflow</button><span id='status' role='status' class='muted'>Start by adding an action</span><button class='primary' type='submit'>Save &amp; publish command</button></div>"
-        body+="<div class='studio'><aside><h2>Blocks</h2><p class='muted'>Drag a block onto the canvas or tap to add. Connect an output to another block's input.</p><input id='block-search' placeholder='Search blocks' aria-label='Search blocks'><div class='library' id='library'><small>Actions</small><button class='block' type='button' data-type='reply' draggable='true'>Text reply</button><button class='block' type='button' data-type='embed' draggable='true'>Embed reply</button><button class='block' type='button' data-type='wait' draggable='true'>Wait</button><button class='block' type='button' data-type='set' draggable='true'>Set variable</button><small>Conditions</small><button class='block' type='button' data-type='condition' draggable='true'>If / else</button></div></aside><div class='stage' id='stage'><div class='world' id='world'><svg class='wires' id='wires' xmlns='http://www.w3.org/2000/svg'></svg><div id='nodes'></div></div></div><aside class='inspector'><h2>Properties</h2><div id='properties'><p class='muted'>Select a block to edit it.</p></div><p class='muted'>Variables: {user}, {user_id}, {server}</p></aside></div></form><section class='card' style='margin-top:20px'><h2>Published commands</h2>"
+        body+="<div class='studio'><aside><h2>Blocks</h2><p class='muted'>Drag a block onto the canvas or tap to add. Connect an output to another block's input.</p><input id='block-search' placeholder='Search blocks' aria-label='Search blocks'><div class='library' id='library'><small>Actions</small><button class='block' type='button' data-type='reply' draggable='true'>Text reply</button><button class='block' type='button' data-type='embed' draggable='true'>Embed reply</button><button class='block' type='button' data-type='wait' draggable='true'>Wait</button><button class='block' type='button' data-type='set' draggable='true'>Set variable</button><small>Conditions</small><button class='block' type='button' data-type='condition' draggable='true'>If / else</button><small>Messaging</small><button class='block' type='button' data-type='dm' draggable='true'>DM invoking user</button><button class='block' type='button' data-type='channel' draggable='true'>Send channel message</button><small>Moderation</small><button class='block' type='button' data-type='ban' draggable='true'>Ban member</button><button class='block' type='button' data-type='kick' draggable='true'>Kick member</button><button class='block' type='button' data-type='timeout' draggable='true'>Timeout / clear</button><button class='block' type='button' data-type='role' draggable='true'>Add role</button><button class='block' type='button' data-type='unrole' draggable='true'>Remove role</button><small>Support</small><button class='block' type='button' data-type='ticket' draggable='true'>Send support ticket</button><button class='block' type='button' data-type='website' draggable='true'>Website link</button><button class='block' type='button' data-type='member_info' draggable='true'>Member information</button><small>Flow</small><button class='block' type='button' data-type='has_role' draggable='true'>Has role?</button><button class='block' type='button' data-type='stop' draggable='true'>Stop workflow</button></div></aside><div class='stage' id='stage'><div class='world' id='world'><svg class='wires' id='wires' xmlns='http://www.w3.org/2000/svg'></svg><div id='nodes'></div></div></div><aside class='inspector'><h2>Properties</h2><div id='properties'><p class='muted'>Select a block to edit it.</p></div><p class='muted'>Variables: {user}, {user_id}, {server}, {input}</p><p class='muted'>Moderation requires a target member and administrator permission. DM sends only to the command invoker.</p></aside></div></form><section class='card' style='margin-top:20px'><h2>Published commands</h2>"
         for name,item in sorted(self.custom.items()):
             body+="<div class='cmd'><div><strong>/"+escape(name)+"</strong><p>"+escape(item["description"])+"</p></div><div class='actions'><a class='btn' href='/tools?tab=commands&amp;edit="+escape(name,quote=True)+"'>Edit flow</a><form method='post' action='/tools'>"+csrf+"<input type='hidden' name='name' value='"+escape(name,quote=True)+"'><button name='action' value='delete'>Delete</button></form></div></div>"
         return response(body+"</section><script src='/builder.js' defer></script>")
@@ -536,6 +604,9 @@ class Control(commands.Bot):
         if not hmac.compare_digest(str(d.get("csrf","")).encode(),s[2].encode()):return response("<h1>Invalid session</h1>",403)
         try:
             g=self.guild();m=await g.fetch_member(s[0]);action=d.get("action")
+            if action=="signout":
+                self.sessions.pop(digest(request.cookies.get("mdpd_control","")),None);self.persist_sessions()
+                r=web.HTTPSeeOther("/");r.del_cookie("mdpd_control",path="/");return r
             if action=="ticket":
                 c=g.get_channel(int(d.get("channel","0")))
                 if not isinstance(c,discord.TextChannel) or not c.permissions_for(m).view_channel or not c.permissions_for(m).send_messages or not c.permissions_for(g.me).send_messages or not c.permissions_for(g.me).embed_links:raise RuntimeError("Channel access denied")
@@ -560,7 +631,7 @@ class Control(commands.Bot):
                     description=str(d.get("description","")).strip()
                     if not 1<=len(description)<=100:raise RuntimeError("Enter a command description")
                     flow=validate_flow(json.loads(str(d.get("flow",""))))
-                    spec={"description":description,"flow":flow,"staff":d.get("staff")!="no","private":d.get("private")!="no"}
+                    spec={"description":description,"flow":flow,"staff":d.get("staff")!="no" or any(n["type"] in ("ban","kick","timeout","role","unrole") for n in flow["nodes"]),"private":d.get("private")!="no"}
                     if name in self.custom:self.tree.remove_command(name,guild=self.ref)
                     self.install_custom(name,spec);self.custom[name]=spec
                 elif action=="publish":
