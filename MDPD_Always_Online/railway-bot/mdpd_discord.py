@@ -190,7 +190,7 @@ class Control(commands.Bot):
             return s if self.admin(m) else None
         except (discord.HTTPException,RuntimeError):return None
     async def health(self,request):
-        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready()},status=200)
+        return web.json_response({"service":"mdpd-bot","discord_ready":self.is_ready()},status=200 if self.is_ready() and self.get_guild(self.guild_id) is not None else 503)
     async def home(self,request):
         s=await self.session(request)
         online=self.is_ready() and self.get_guild(self.guild_id) is not None
