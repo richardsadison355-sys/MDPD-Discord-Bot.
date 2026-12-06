@@ -25,7 +25,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -96,7 +96,7 @@ def validate_flow(raw):
             color=n.get("color","d4af52")
             if not isinstance(color,str) or not re.fullmatch(r"[a-fA-F0-9]{6}",color):raise RuntimeError("Invalid embed color")
             q["color"]=color
-        if kind in ("channel","ticket"):
+        if kind=="channel":
             cid=n.get("channel","")
             if not isinstance(cid,str) or not re.fullmatch(r"[0-9]{15,22}",cid):raise RuntimeError("Choose a destination channel")
             q["channel"]=cid
@@ -152,6 +152,8 @@ def selftest():
     assert len(RANKS)==12 and sum(map(len,CHANNELS.values()))==17
     assert len(digest("test"))==64
     assert len(validate_flow(flow_for({"message":"hello"}))["nodes"])==2
+    ticket_flow={"nodes":[{"id":"start","type":"trigger"},{"id":"support","type":"ticket","text":"Help"}],"edges":[{"from":"start","port":"next","to":"support"}]}
+    assert "channel" not in validate_flow(ticket_flow)["nodes"][1]
     try:validate_flow({"nodes":[{"id":"start","type":"trigger"}],"edges":[]})
     except RuntimeError:pass
     else:raise AssertionError("Empty workflow published")
@@ -183,7 +185,8 @@ class Control(commands.Bot):
         self.lock=asyncio.Lock();self.codes={};self.sessions=load_sessions();self.attempts=[];self.oauth_flows={}
         self.last="Not checked";self.last_sync="Never";self.count=None;self.runner=None;self.portal_http=None
         self.install_commands()
-        self.custom=self.settings.get('custom',{})
+        self.custom={name:spec for name,spec in self.settings.get('custom',{}).items() if name not in {x[0] for x in COMMANDS}}
+        self.ticket_lock=asyncio.Lock();self.ticket_times={};self.last_ticket_number=0
         self.custom_lock=asyncio.Lock()
         for name,spec in self.custom.items():self.install_custom(name,spec)
     async def start_web(self):
@@ -503,6 +506,64 @@ class Control(commands.Bot):
             message=str(e) if isinstance(e,RuntimeError) else "Action failed; check settings and bot permissions."
         LOG.info("Dashboard action %s by authorized administrator",action)
         return response("<section class='card'><h1>Operation result</h1><p class='notice'>" +escape(message).replace('\n','<br>')+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
+    async def create_support_ticket(self,member,subject,details,category="General support",color=0xd4af52):
+        g=self.guild()
+        if not isinstance(member,discord.Member) or member.guild.id!=g.id or member.bot or member.pending:
+            raise RuntimeError("Complete server membership before creating a ticket.")
+        if not 1<=len(subject.strip())<=120 or not 1<=len(details.strip())<=1800 or category not in ("General support","Technical issue","Personnel assistance","Report an issue"):
+            raise RuntimeError("Invalid ticket fields.")
+        if not g.me or not g.me.guild_permissions.manage_channels:
+            raise RuntimeError("The bot needs Manage Channels to create support tickets.")
+        async with self.ticket_lock:
+            now=time.monotonic()
+            self.ticket_times={uid:t for uid,t in self.ticket_times.items() if now-t<60}
+            if member.id in self.ticket_times:
+                raise RuntimeError("Wait one minute before sending another ticket.")
+            channels=await g.fetch_channels()
+            roles=await g.fetch_roles()
+            staff_ids={self.admin_id}
+            support_id=os.getenv("DISCORD_SUPPORT_ROLE_ID","").strip()
+            if support_id:
+                if not support_id.isdecimal():raise RuntimeError("Invalid support role configuration.")
+                staff_ids.add(int(support_id))
+            staff_roles=[r for r in roles if r.id in staff_ids and not r.is_default() and not r.managed and not r.name.startswith(PREFIX)]
+            if support_id and not any(r.id==int(support_id) for r in staff_roles):
+                raise RuntimeError("Configured support role is unavailable.")
+            staff=discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True,embed_links=True)
+            private={g.default_role:discord.PermissionOverwrite(view_channel=False),
+                     g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,embed_links=True,manage_channels=True)}
+            private.update({r:staff for r in staff_roles})
+            category_name="MDPD | Support Tickets"
+            categories=[c for c in channels if isinstance(c,discord.CategoryChannel) and (c.name==category_name or re.fullmatch(re.escape(category_name)+r" [0-9]+",c.name))]
+            available=next((c for c in sorted(categories,key=lambda c:c.position) if sum(getattr(ch,"category_id",None)==c.id for ch in channels)<50),None)
+            if available is None:
+                names={c.name for c in categories}
+                name=category_name
+                suffix=2
+                while name in names:
+                    name=category_name+" "+str(suffix);suffix+=1
+                available=await g.create_category(name,overwrites=private,reason="MDPD private support ticket category")
+            # Time-based numeric IDs remain distinct across normal restarts, even when old channels are removed.
+            existing=[int(m.group(1)) for c in channels if (m:=re.fullmatch(r"support-ticket-([0-9]+)",c.name))]
+            number=max(time.time_ns()//1_000_000,self.last_ticket_number+1,max(existing,default=0)+1)
+            self.last_ticket_number=number
+            ticket=str(number)
+            overwrites=dict(private);overwrites[member]=staff
+            channel=await g.create_text_channel("support-ticket-"+ticket,category=available,overwrites=overwrites,topic="MDPD support ticket #"+ticket+" | Requester: "+str(member.id),reason="Support ticket requested by "+str(member.id))
+            e=discord.Embed(title="MDPD Support Ticket #"+ticket,description=details,color=color)
+            e.add_field(name="Subject",value=subject,inline=False)
+            e.add_field(name="Category",value=category)
+            e.add_field(name="Submitted by",value=str(member)+" ("+str(member.id)+")",inline=False)
+            e.set_footer(text="MDPD ACRP | Support Services")
+            try:
+                msg=await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                try:await channel.delete(reason="Rollback incomplete support ticket")
+                except discord.HTTPException:LOG.warning("Could not roll back incomplete ticket channel %s",channel.id)
+                raise
+            self.ticket_times[member.id]=time.monotonic()
+            LOG.info("Support ticket %s created channel=%s requester=%s",ticket,channel.id,member.id)
+            return ticket,channel,msg
     def install_custom(self,name,spec):
         flow=flow_for(spec)
         requires_target=any(n["type"] in ("ban","kick","timeout","role","unrole") for n in flow["nodes"])
@@ -531,15 +592,15 @@ class Control(commands.Bot):
                         sent+=1
                     elif kind=="dm":
                         await i.user.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
-                    elif kind in ("channel","ticket"):
+                    elif kind=="ticket":
+                        actor=await self.guild().fetch_member(i.user.id)
+                        ref,channel,_=await self.create_support_ticket(actor,"Support request /"+name,expand(n["text"]),color=int(n["color"],16))
+                        await i.followup.send("Support ticket #"+ref+" created: "+channel.mention,ephemeral=True)
+                        sent+=1
+                    elif kind=="channel":
                         g=self.guild();c=g.get_channel(int(n["channel"]));actor=await g.fetch_member(i.user.id)
                         if not isinstance(c,discord.TextChannel) or not c.permissions_for(actor).view_channel or not c.permissions_for(actor).send_messages or not c.permissions_for(g.me).view_channel or not c.permissions_for(g.me).send_messages:raise RuntimeError("Destination access denied")
-                        if kind=="ticket":
-                            if not c.permissions_for(g.me).embed_links:raise RuntimeError("Missing Embed Links")
-                            ref=secrets.token_hex(5).upper()
-                            e=discord.Embed(title="Support ticket "+ref,description=expand(n["text"]),color=int(n["color"],16));e.add_field(name="Submitted by",value=str(actor.id))
-                            await c.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
-                        else:await c.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
+                        await c.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
                     elif kind in ("ban","kick","timeout","role","unrole"):
                         g=self.guild();target=await g.fetch_member(target.id);actor=await g.fetch_member(i.user.id)
                         if not self.admin(actor):raise RuntimeError("Administrator access required")
@@ -581,9 +642,7 @@ class Control(commands.Bot):
         if tab=="roles" and admin:return response(await self.binding_panel(csrf,s[0]))
         if tab=="settings" and admin:return web.HTTPFound("/")
         if tab=="tickets":
-            channels=[c for c in m.guild.text_channels if c.permissions_for(m).view_channel and c.permissions_for(m).send_messages and c.permissions_for(m.guild.me).send_messages and c.permissions_for(m.guild.me).view_channel and c.permissions_for(m.guild.me).embed_links]
-            opts="".join("<option value='"+str(c.id)+"'>"+escape("#"+c.name)+"</option>" for c in channels)
-            return response("<h1>Support Tickets</h1><section class='card'><p>Submit a support request to a channel you can already access. Everyone with access to that channel may read it.</p><form method='post' action='/tools'>"+csrf+"<label>Destination channel<select name='channel' required>"+opts+"</select></label><label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='1800' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></section>")
+            return response("<h1>Support Tickets</h1><section class='card'><p>Each request creates a numbered private Discord channel accessible to you and authorized support staff. Discord administrators can also access it.</p><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='1800' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></section>")
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
         editing=request.query.get("edit","")
         spec=self.custom.get(editing,{})
@@ -611,18 +670,9 @@ class Control(commands.Bot):
                 self.sessions.pop(digest(request.cookies.get("mdpd_control","")),None);self.persist_sessions()
                 r=web.HTTPSeeOther("/");r.del_cookie("mdpd_control",path="/");return r
             if action=="ticket":
-                c=g.get_channel(int(d.get("channel","0")))
-                if not isinstance(c,discord.TextChannel) or not c.permissions_for(m).view_channel or not c.permissions_for(m).send_messages or not c.permissions_for(g.me).send_messages or not c.permissions_for(g.me).embed_links:raise RuntimeError("Channel access denied")
                 subject=str(d.get("subject","")).strip();details=str(d.get("details","")).strip();category=str(d.get("category",""))
-                if not 1<=len(subject)<=120 or not 1<=len(details)<=1800 or category not in ("General support","Technical issue","Personnel assistance","Report an issue"):raise RuntimeError("Invalid ticket fields")
-                if not hasattr(self,"ticket_times"):self.ticket_times={}
-                if time.monotonic()-self.ticket_times.get(m.id,-1000)<60:raise RuntimeError("Wait one minute before sending another ticket")
-                self.ticket_times[m.id]=time.monotonic()
-                ticket=secrets.token_hex(5).upper()
-                e=discord.Embed(title="Support ticket "+ticket,description=details,color=0xd4af52)
-                e.add_field(name="Subject",value=subject,inline=False);e.add_field(name="Category",value=category);e.add_field(name="Submitted by",value=str(m)+" ("+str(m.id)+")",inline=False)
-                msg=await c.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
-                return response("<h1>Ticket sent</h1><p>Reference "+ticket+"</p><a class='btn' href='"+escape(msg.jump_url,quote=True)+"'>View Discord message</a>")
+                ticket,channel,msg=await self.create_support_ticket(m,subject,details,category)
+                return response("<h1>Ticket created</h1><p>Reference #"+ticket+"</p><a class='btn primary' href='"+escape(msg.jump_url,quote=True)+"'>Open private Discord support channel</a>")
             if not self.admin(m):raise RuntimeError("Administrator access required")
             name=str(d.get("name","")).strip().lower()
             if not re.fullmatch(r"[a-z0-9_-]{1,32}",name) or name in {x[0] for x in COMMANDS}:raise RuntimeError("Invalid or reserved command name")
@@ -747,6 +797,37 @@ class Control(commands.Bot):
         async def website(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
         @self.tree.command(name="mdpd-portal",description="Open the personnel portal",guild=self.ref)
         async def portal(i:discord.Interaction):await i.response.send_message(PORTAL,ephemeral=True)
+        @self.tree.command(name="purge",description="Remove up to 100 recent messages in this channel, skipping pinned messages",guild=self.ref)
+        @app_commands.default_permissions(manage_messages=True)
+        @app_commands.describe(amount="Number of recent messages to check (1–100)")
+        async def purge(i:discord.Interaction,amount:app_commands.Range[int,1,100]):
+            await i.response.defer(ephemeral=True,thinking=True)
+            try:
+                g=self.guild();c=i.channel
+                if i.guild_id!=g.id or not isinstance(i.user,discord.Member) or not isinstance(c,discord.TextChannel):
+                    raise RuntimeError("Use this command in a server text channel.")
+                actor=await g.fetch_member(i.user.id)
+                for member,label in ((actor,"You"),(g.me,"The bot")):
+                    perms=c.permissions_for(member)
+                    if not (perms.view_channel and perms.manage_messages and perms.read_message_history):
+                        raise RuntimeError(label+" need View Channel, Manage Messages and Read Message History.")
+                removed=await c.purge(limit=amount,check=lambda message:not message.pinned,reason="MDPD purge by "+str(actor.id))
+                LOG.info("Purge actor=%s channel=%s count=%s",actor.id,c.id,len(removed))
+                await i.followup.send("Deleted "+str(len(removed))+" message(s). Pinned messages were skipped.",ephemeral=True)
+            except (RuntimeError,discord.HTTPException) as exc:
+                await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Discord rejected or interrupted the purge; check permissions and channel history.",ephemeral=True)
+        @self.tree.command(name="ticket",description="Open a numbered private support channel",guild=self.ref)
+        @app_commands.choices(category=[app_commands.Choice(name=c,value=c) for c in ("General support","Technical issue","Personnel assistance","Report an issue")])
+        async def ticket_cmd(i:discord.Interaction,subject:str,details:str,category:str="General support"):
+            await i.response.defer(ephemeral=True,thinking=True)
+            try:
+                g=self.guild()
+                if i.guild_id!=g.id or not isinstance(i.user,discord.Member):raise RuntimeError("Use this command in the MDPD server.")
+                actor=await g.fetch_member(i.user.id)
+                ref,channel,_=await self.create_support_ticket(actor,subject.strip(),details.strip(),category)
+                await i.followup.send("Ticket #"+ref+" created: "+channel.mention,ephemeral=True)
+            except (RuntimeError,discord.HTTPException) as exc:
+                await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Could not create the ticket. Check bot permissions or contact an administrator.",ephemeral=True)
         @self.tree.command(name="ban",description="Ban a server member",guild=self.ref)
         @app_commands.default_permissions(ban_members=True)
         async def ban(i:discord.Interaction,user:discord.Member,reason:str="No reason provided"):
