@@ -539,6 +539,62 @@ class Control(commands.Bot):
         except discord.InvalidData:
             LOG.warning("Using supported cached channels for ticket routing in guild %s",guild.id)
             return list(guild.channels)
+    async def ticket_transcript_pdf(self,ticket,lines):
+        import io
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, KeepTogether
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib import colors
+        from reportlab.lib.utils import ImageReader
+        from xml.sax.saxutils import escape as xml_escape
+        assets={}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            for key,url in (("badge",DPD_DM_BADGE),("banner",DPD_DM_BANNER)):
+                try:
+                    async with session.get(url) as response:
+                        response.raise_for_status()
+                        raw=await response.content.read(5*1024*1024+1)
+                        if len(raw)>5*1024*1024:raise ValueError("Image too large")
+                        reader=ImageReader(io.BytesIO(raw))
+                        reader.getSize()
+                        assets[key]=raw
+                except Exception as exc:LOG.warning("Transcript branding %s unavailable: %s",key,type(exc).__name__)
+        def render():
+            out=io.BytesIO()
+            navy=colors.HexColor("#102743")
+            gold=colors.HexColor("#B89A53")
+            styles=getSampleStyleSheet()
+            body=ParagraphStyle("TranscriptBody",fontName="Helvetica",fontSize=9,leading=14,textColor=navy,spaceAfter=7,splitLongWords=True)
+            heading=ParagraphStyle("TranscriptHeading",fontName="Helvetica-Bold",fontSize=22,leading=27,textColor=navy,spaceAfter=10)
+            meta=ParagraphStyle("TranscriptMeta",parent=body,fontSize=10,leading=15)
+            def clean(value):
+                return xml_escape("".join(c for c in str(value) if ord(c)>=32 or c in "\n\t")).replace("\n","<br/>")
+            def page(canvas,doc):
+                w,h=doc.pagesize
+                canvas.setFillColor(navy);canvas.rect(0,h-76,w,76,fill=1,stroke=0)
+                canvas.setFillColor(gold);canvas.rect(0,h-79,w,3,fill=1,stroke=0)
+                if "badge" in assets:
+                    canvas.drawImage(ImageReader(io.BytesIO(assets["badge"])),38,h-65,50,50,preserveAspectRatio=True,mask="auto")
+                canvas.setFillColor(colors.white);canvas.setFont("Helvetica-Bold",15);canvas.drawString(100,h-34,"DALLAS POLICE DEPARTMENT")
+                canvas.setFont("Helvetica",9);canvas.drawString(100,h-51,"HTRP  |  OFFICE OF SUPPORT SERVICES")
+                canvas.setStrokeColor(gold);canvas.line(40,43,w-40,43)
+                canvas.setFillColor(navy);canvas.setFont("Helvetica",8);canvas.drawString(40,29,"PRIVATE ROLEPLAY SUPPORT RECORD  |  #"+ticket)
+                canvas.drawRightString(w-40,29,"Page "+str(doc.page))
+            doc=SimpleDocTemplate(out,pagesize=(612,792),leftMargin=42,rightMargin=42,topMargin=96,bottomMargin=58,title="DPD Support Ticket "+ticket,author="Dallas Police Department | HTRP")
+            story=[]
+            if "banner" in assets:
+                raw=assets["banner"];iw,ih=ImageReader(io.BytesIO(raw)).getSize()
+                scale=min(528/iw,140/ih)
+                story.extend([Image(io.BytesIO(raw),width=iw*scale,height=ih*scale),Spacer(1,14)])
+            story.append(Paragraph("Support Ticket Transcript",heading))
+            for line in lines[:3]:story.append(Paragraph(clean(line),meta))
+            story.append(Spacer(1,12))
+            story.append(Paragraph("<b>Conversation record</b>",meta))
+            for line in lines[4:]:
+                if not line:continue
+                story.append(Paragraph(clean(line),body))
+            doc.build(story,onFirstPage=page,onLaterPages=page)
+            return out.getvalue()
+        return await asyncio.to_thread(render)
     def ticket_manage_view(self):
         view=discord.ui.View(timeout=None)
         for action,label,style in (("claim","Claim Ticket",discord.ButtonStyle.primary),("close","Close Ticket",discord.ButtonStyle.danger)):
@@ -580,12 +636,14 @@ class Control(commands.Bot):
                             lines.append("Embed: "+json.dumps(embed.to_dict(),ensure_ascii=False))
                         for attachment in message.attachments:
                             lines.append("Attachment: "+attachment.filename+" (original file not archived)")
-                    transcript="\n".join(lines).encode("utf-8")
+                    transcript=await self.ticket_transcript_pdf(ticket,lines)
                     if len(transcript)>8*1024*1024:raise RuntimeError("Transcript exceeds archive limit. Ticket retained.")
                     for recipient in recipients.values():
                         try:
-                            archive=await recipient.send("Private ticket transcript #"+ticket,file=discord.File(io.BytesIO(transcript),filename="ticket-"+ticket+".txt"),allowed_mentions=discord.AllowedMentions.none())
+                            archive=await recipient.send("Private ticket transcript #"+ticket,file=discord.File(io.BytesIO(transcript),filename="DPD-Ticket-"+ticket+".pdf"),allowed_mentions=discord.AllowedMentions.none())
                             notice=discord.Embed(title="DPD | Support Ticket Closure",description="Ticket #"+ticket+" has been closed by "+str(i.user)+". Your private transcript is available below.",color=0x747f8d)
+                            notice.set_thumbnail(url=DPD_DM_BADGE)
+                            notice.set_image(url=DPD_DM_BANNER)
                             view=discord.ui.View()
                             view.add_item(discord.ui.Button(label="View Ticket Logs",url=archive.jump_url))
                             await recipient.send(embed=notice,view=view,allowed_mentions=discord.AllowedMentions.none())
