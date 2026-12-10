@@ -234,7 +234,7 @@ class Control(commands.Bot):
             if not isinstance(channel,discord.TextChannel) or channel.guild.id!=self.guild_id:
                 LOG.warning("Welcome channel is not a text channel in the configured server")
                 return
-            await channel.send("Welcome to the MRPD official server, "+member.mention+"!",allowed_mentions=discord.AllowedMentions(everyone=False,roles=False,users=[member],replied_user=False))
+            await channel.send("Welcome to HTRP | Dallas Police Department Official Server, "+member.mention+"!",allowed_mentions=discord.AllowedMentions(everyone=False,roles=False,users=[member],replied_user=False))
             LOG.info("Welcome message sent")
         except discord.HTTPException as exc:LOG.warning("Welcome message failed: HTTP %s",exc.status)
     @web.middleware
