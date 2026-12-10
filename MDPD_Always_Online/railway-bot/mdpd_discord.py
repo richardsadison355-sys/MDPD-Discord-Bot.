@@ -32,7 +32,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
 def load_settings():
@@ -263,7 +263,7 @@ class Control(commands.Bot):
         try:
             async with self.portal_http.request("POST" if data is not None else "GET",PORTAL+"/api/discord-sync/"+endpoint,headers={"Authorization":"Bearer "+key},json=data,allow_redirects=False) as r:
                 if r.status!=200:
-                    if endpoint=="discipline":
+                    if endpoint in ("discipline","announcement"):
                         try: detail=(await r.json()).get("error")
                         except (ValueError,aiohttp.ClientError,AttributeError): detail=None
                         if isinstance(detail,str) and 0<len(detail)<=1000:raise RuntimeError(detail)
@@ -849,6 +849,28 @@ class Control(commands.Bot):
         @app_commands.describe(user="Linked department member",reason="Reason for clearing the strike",record_id="DISC number if the member has multiple active strikes")
         async def remove_strike(i:discord.Interaction,user:discord.Member,reason:str,record_id:app_commands.Range[int,1,2147483647]=None):
             await discipline_command(i,user,reason,"remove",record_id)
+        @self.tree.command(name="announcement",description="Publish a Command Staff announcement to the personnel website",guild=self.ref)
+        @app_commands.describe(title="Announcement title (up to 100 characters)",message="Announcement body (up to 1500 characters)")
+        async def announcement(i:discord.Interaction,title:str,message:str):
+            try:
+                await i.response.defer(ephemeral=True,thinking=True)
+            except discord.NotFound:
+                return
+            try:
+                if i.guild_id!=self.guild_id:raise RuntimeError("Use this command in the department server.")
+                title,message=title.strip(),message.strip()
+                if not 1<=len(title)<=100 or not 1<=len(message)<=1500:raise RuntimeError("Enter a title (1–100 characters) and message (1–1500 characters).")
+                result=await self.api("announcement",{"guild_id":str(i.guild_id),"actor":str(i.user.id),"interaction":str(i.id),"title":title,"message":message})
+                aid=result["announcement_id"]
+                status="Already published; no duplicate created." if result.get("duplicate") else "Published to the website successfully."
+                notice=discord.Embed(title="Website announcement",description=status,color=0x102b4d)
+                notice.add_field(name="Title",value=title,inline=False)
+                notice.add_field(name="Announcement ID",value=str(aid),inline=True)
+                notice.add_field(name="Location",value="[Personnel portal]("+PORTAL+") → Announcements",inline=False)
+                notice.set_footer(text="Dallas Police Department · Heart of Texas Roleplay")
+                await i.followup.send(embed=dpd_dm_brand(notice),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+            except (RuntimeError,discord.HTTPException,KeyError,TypeError,ValueError) as e:
+                await i.followup.send(str(e) if isinstance(e,RuntimeError) else "Publishing could not be confirmed. Check the website before retrying.",ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
         @self.tree.command(name="purge",description="Remove up to 100 recent messages in this channel, skipping pinned messages",guild=self.ref)
         @app_commands.default_permissions(manage_messages=True)
         @app_commands.describe(amount="Number of recent messages to check (1–100)")
