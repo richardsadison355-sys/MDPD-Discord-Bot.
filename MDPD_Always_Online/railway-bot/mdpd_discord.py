@@ -529,6 +529,14 @@ class Control(commands.Bot):
             message=str(e) if isinstance(e,RuntimeError) else "Action failed; check settings and bot permissions."
         LOG.info("Dashboard action %s by authorized administrator",action)
         return response("<section class='card'><h1>Operation result</h1><p class='notice'>" +escape(message).replace('\n','<br>')+"</p><a class='btn primary' href='/'>Return to dashboard</a></section>")
+    async def ticket_channels(self,guild):
+        # Discord can introduce channel types before discord.py supports them.
+        # The gateway cache retains supported channels without rejecting the entire list.
+        try:
+            return await guild.fetch_channels()
+        except discord.InvalidData:
+            LOG.warning("Using supported cached channels for ticket routing in guild %s",guild.id)
+            return list(guild.channels)
     async def create_support_ticket(self,member,subject,details,category="General support",color=0xd4af52):
         g=self.guild()
         if not isinstance(member,discord.Member) or member.guild.id!=g.id or member.bot or member.pending:
@@ -542,7 +550,7 @@ class Control(commands.Bot):
             self.ticket_times={uid:t for uid,t in self.ticket_times.items() if now-t<60}
             if member.id in self.ticket_times:
                 raise RuntimeError("Wait one minute before sending another ticket.")
-            channels=await g.fetch_channels()
+            channels=await self.ticket_channels(g)
             roles=await g.fetch_roles()
             staff_ids={self.admin_id}
             config=self.settings.get("ticket_config",{})
@@ -687,7 +695,7 @@ class Control(commands.Bot):
             configuration="<p class='notice'>Ticket configuration saved.</p>" if admin and request.query.get("saved")=="1" else ""
             if admin:
                 config=self.settings.get("ticket_config",{})
-                channels=await m.guild.fetch_channels();roles=await m.guild.fetch_roles()
+                channels=await self.ticket_channels(m.guild);roles=await m.guild.fetch_roles()
                 def options(items,key,default):
                     return "<option value=''>"+default+"</option>"+"".join("<option value='"+str(x.id)+"'"+(" selected" if str(x.id)==config.get(key) else "")+">"+escape(x.name)+"</option>" for x in items)
                 configuration+="<details class='card ticket-disclosure' id='ticket-configuration'><summary>Ticket Configuration</summary><p>Configure where new private tickets are created, where staff receive embedded notifications, and which role can access new tickets. Existing tickets are not modified.</p><form method='post' action='/tools'>"+csrf+"<label>Notification channel<select name='notify'>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"notify","Disabled")+"</select></label><label>New ticket category<select name='category'>"+options([x for x in channels if isinstance(x,discord.CategoryChannel)],"category","Automatically create DPD category")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></details>"
@@ -724,7 +732,7 @@ class Control(commands.Bot):
                 return response("<h1>Ticket created</h1><section class='card'><p>Reference #"+ticket+"</p><p>Your request has been submitted. Support staff can respond in your private channel.</p><a class='btn primary' href='"+escape(msg.jump_url,quote=True)+"'>Open private Discord support channel</a> <a class='btn' href='/tools?tab=tickets'>Back to Support Tickets</a></section>")
             if not self.admin(m):raise RuntimeError("Administrator access required")
             if action=="ticket-config":
-                channels=await g.fetch_channels();roles=await g.fetch_roles()
+                channels=await self.ticket_channels(g);roles=await g.fetch_roles()
                 config={k:str(d.get(k,"")).strip() for k in ("notify","category","role")}
                 config["color"]=str(d.get("color","")).lstrip("#")
                 if not re.fullmatch(r"[0-9a-fA-F]{6}",config["color"]):raise RuntimeError("Invalid embed color")
