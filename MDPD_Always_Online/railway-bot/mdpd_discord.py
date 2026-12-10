@@ -948,7 +948,10 @@ class Control(commands.Bot):
                 if embed and (not perms.embed_links or not bot_perms.embed_links):raise RuntimeError("Embed Links permission required.")
                 if not message.strip() or len(message)>(4096 if embed else 2000):raise RuntimeError("Message is empty or too long.")
                 if not re.fullmatch(r"[0-9a-fA-F]{6}",color):raise RuntimeError("Invalid color.")
-                if embed:await i.channel.send(embed=discord.Embed(description=message,color=int(color,16)),allowed_mentions=discord.AllowedMentions.none())
+                if embed:
+                    announcement=discord.Embed(description=message,color=int(color,16))
+                    announcement.set_author(name="Dallas Police Department",icon_url=DPD_DM_BADGE)
+                    await i.channel.send(embed=announcement,allowed_mentions=discord.AllowedMentions.none())
                 else:await i.channel.send(message,allowed_mentions=discord.AllowedMentions.none())
                 return "Message sent."
             await self.moderation_action(i,"manage_messages",run,captain=True)
