@@ -240,8 +240,8 @@ class Control(commands.Bot):
         except (RuntimeError,discord.HTTPException,KeyError) as exc:LOG.warning("Role mapping verification unavailable: %s",type(exc).__name__)
         try:
             if not getattr(self,"ticket_release_announced",False):
-                channels=await self.guild().fetch_channels()
-                matches=[c for c in channels if isinstance(c,discord.TextChannel) and c.id==1579030847477121064]
+                target=await self.guild().fetch_channel(1579030847477121064)
+                matches=[target] if isinstance(target,discord.TextChannel) else []
                 if len(matches)!=1:
                     LOG.warning("Ticket release announcement skipped: found %s matching bot update channels",len(matches))
                 else:
