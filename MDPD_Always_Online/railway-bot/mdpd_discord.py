@@ -238,6 +238,31 @@ class Control(commands.Bot):
             data=await self.binding_data()
             LOG.info("Website effective role bindings: %s",json.dumps(data["roles"],ensure_ascii=True))
         except (RuntimeError,discord.HTTPException,KeyError) as exc:LOG.warning("Role mapping verification unavailable: %s",type(exc).__name__)
+        try:
+            if not getattr(self,"ticket_release_announced",False):
+                channels=await self.guild().fetch_channels()
+                matches=[c for c in channels if isinstance(c,discord.TextChannel) and re.sub(r"[^a-z]","",c.name.lower()) in ("botupdate","botupdates")]
+                if len(matches)!=1:
+                    LOG.warning("Ticket release announcement skipped: found %s matching bot update channels",len(matches))
+                else:
+                    channel=matches[0]
+                    marker="DPD Support Services | Release 2026-12-10-ticket-pdf"
+                    found=False
+                    async for message in channel.history(limit=None):
+                        if message.author.id==self.user.id and any(e.footer.text==marker for e in message.embeds):
+                            found=True
+                            break
+                    if not found:
+                        e=discord.Embed(title="DPD Bot Update | Support Ticket System",description="**New support ticket improvements**\n\n• Two-step departmental incident report with seven required fields and severity validation.\n• Private support channels with Claim Ticket and Close Ticket buttons, plus /claim and /close.\n• Modern DPD PDF transcripts containing incident details, claimed-by information and actual ticket conversation.\n• Automated bot messages and raw embed data removed from transcripts.\n• Private closure DMs with View Ticket Logs for the requester and responsible staff.\n• Ticket channels are deleted after successful transcript delivery.\n• Improved PDF image handling and safe fallback if branding images fail.\n\nPlease complete all incident details when opening a ticket. Report any remaining issues through the support panel.",color=0x102743)
+                        e.set_author(name="Dallas Police Department",icon_url=DPD_DM_BADGE)
+                        e.set_thumbnail(url=DPD_DM_BADGE)
+                        e.set_image(url=DPD_DM_BANNER)
+                        e.set_footer(text=marker)
+                        await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                    self.ticket_release_announced=True
+                    LOG.info("Ticket release announcement present in channel %s",channel.id)
+        except Exception:
+            LOG.exception("Ticket release announcement failed")
     async def on_member_join(self,member):
         if member.guild.id!=self.guild_id:return
         try:
