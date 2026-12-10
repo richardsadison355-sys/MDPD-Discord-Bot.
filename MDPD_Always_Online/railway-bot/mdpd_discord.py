@@ -186,7 +186,7 @@ def render(body,title="DPD | Discord Operations Center"):
         member,csrf=profile
         role="Server owner" if member.id==member.guild.owner_id else member.top_role.name
         account="<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap'><img src='"+escape(str(member.display_avatar.with_size(64)),quote=True)+"' width='44' height='44' style='border-radius:50%' alt='Discord avatar'><div><strong>"+escape(member.display_name)+"</strong><small style='display:block'>"+escape(role)+"</small></div><form method='post' action='/tools'><input type='hidden' name='csrf' value='"+escape(csrf,quote=True)+"'><button name='action' value='signout'>Sign out</button></form></div>"
-    navigation="<details class='dashboard-menu'><summary><span class='hamburger' aria-hidden='true'><i></i><i></i><i></i></span><span>Menu</span><span class='menu-chevron' aria-hidden='true'>⌄</span></summary><nav class='actions dashboard-nav' aria-label='Dashboard navigation'><a class='btn' href='/'>Dashboard</a><a class='btn' href='/tools?tab=roles'>Role Bindings</a><a class='btn' href='/tools?tab=tickets'>Support Tickets</a><a class='btn' href='/tools?tab=commands'>Command Builder</a><a class='btn' href='/tools?tab=settings'>Settings</a></nav></details>" if profile else "<nav class='public-nav' aria-label='Public navigation'><a class='btn' href='/'>Home</a><a class='btn' href='/#support'>Support Tickets</a><a class='btn' href='"+PORTAL+"/api/mdpd-contact'>Website Help Desk</a></nav>"
+    navigation="<details class='dashboard-menu'><summary><span class='hamburger' aria-hidden='true'><i></i><i></i><i></i></span><span>Menu</span><span class='menu-chevron' aria-hidden='true'>⌄</span></summary><nav class='actions dashboard-nav' aria-label='Dashboard navigation'><a class='btn' href='/'>Dashboard</a><a class='btn' href='/tools?tab=roles'>Role Bindings</a><a class='btn' href='/tools?tab=tickets'>Support Tickets</a><a class='btn' href='/tools?tab=ticket-settings'>Ticket Configuration</a><a class='btn' href='/tools?tab=commands'>Command Builder</a><a class='btn' href='/tools?tab=settings'>Settings</a></nav></details>" if profile else "<nav class='public-nav' aria-label='Public navigation'><a class='btn' href='/'>Home</a><a class='btn' href='/#support'>Support Tickets</a><a class='btn' href='"+PORTAL+"/api/mdpd-contact'>Website Help Desk</a></nav>"
     return "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>"+escape(title)+"</title>"+favicon+"<style>"+CSS+"</style></head><body><main><header><div class='brand'><div class='mark'>"+mark+"</div><div><strong>DALLAS POLICE DEPARTMENT</strong><small>Heart of Texas Roleplay · Discord Operations</small></div></div>"+account+"</header>"+navigation+"<section class='department-banner' aria-label='Dallas Police Department banner'><img src='"+escape(PORTAL+"/dpd-discord-banner.jpg",quote=True)+"' alt='Dallas Police Department — Heart of Texas Roleplay'><div class='banner-label'>HEART OF TEXAS ROLEPLAY <span>DISCORD OPERATIONS CENTER</span></div></section>"+body+"<footer>DPD · Heart of Texas Roleplay · Discord Operations Center · Roleplay community, not a government service</footer></main></body></html>"
 def response(body,status=200):
     return web.Response(text=render(body),content_type="text/html",status=status)
@@ -543,7 +543,8 @@ class Control(commands.Bot):
             channels=await g.fetch_channels()
             roles=await g.fetch_roles()
             staff_ids={self.admin_id}
-            support_id=os.getenv("DISCORD_SUPPORT_ROLE_ID","").strip()
+            config=self.settings.get("ticket_config",{})
+            support_id=str(config.get("role") or os.getenv("DISCORD_SUPPORT_ROLE_ID","")).strip()
             if support_id:
                 if not support_id.isdecimal():raise RuntimeError("Invalid support role configuration.")
                 staff_ids.add(int(support_id))
@@ -554,34 +555,50 @@ class Control(commands.Bot):
             private={g.default_role:discord.PermissionOverwrite(view_channel=False),
                      g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,embed_links=True,manage_channels=True)}
             private.update({r:staff for r in staff_roles})
-            category_name="MDPD | Support Tickets"
+            category_name="DPD | Support Tickets"
             categories=[c for c in channels if isinstance(c,discord.CategoryChannel) and (c.name==category_name or re.fullmatch(re.escape(category_name)+r" [0-9]+",c.name))]
             available=next((c for c in sorted(categories,key=lambda c:c.position) if sum(getattr(ch,"category_id",None)==c.id for ch in channels)<50),None)
+            if config.get("category"):
+                available=next((ch for ch in channels if isinstance(ch,discord.CategoryChannel) and str(ch.id)==config["category"]),None)
+                if available is None:raise RuntimeError("Configured ticket category no longer exists.")
+                if sum(getattr(ch,"category_id",None)==available.id for ch in channels)>=50:raise RuntimeError("Configured ticket category is full.")
             if available is None:
                 names={c.name for c in categories}
                 name=category_name
                 suffix=2
                 while name in names:
                     name=category_name+" "+str(suffix);suffix+=1
-                available=await g.create_category(name,overwrites=private,reason="MDPD private support ticket category")
+                available=await g.create_category(name,overwrites=private,reason="DPD private support ticket category")
             # Time-based numeric IDs remain distinct across normal restarts, even when old channels are removed.
             existing=[int(m.group(1)) for c in channels if (m:=re.fullmatch(r"support-ticket-([0-9]+)",c.name))]
             number=max(time.time_ns()//1_000_000,self.last_ticket_number+1,max(existing,default=0)+1)
             self.last_ticket_number=number
             ticket=str(number)
             overwrites=dict(private);overwrites[member]=staff
-            channel=await g.create_text_channel("support-ticket-"+ticket,category=available,overwrites=overwrites,topic="MDPD support ticket #"+ticket+" | Requester: "+str(member.id),reason="Support ticket requested by "+str(member.id))
-            e=discord.Embed(title="MDPD Support Ticket #"+ticket,description=details,color=color)
+            channel=await g.create_text_channel("support-ticket-"+ticket,category=available,overwrites=overwrites,topic="DPD support ticket #"+ticket+" | Requester: "+str(member.id),reason="Support ticket requested by "+str(member.id))
+            e=discord.Embed(title="DPD Support Ticket #"+ticket,description=details,color=int(config.get("color",format(color,"06x")),16),timestamp=discord.utils.utcnow())
             e.add_field(name="Subject",value=subject,inline=False)
             e.add_field(name="Category",value=category)
             e.add_field(name="Submitted by",value=str(member)+" ("+str(member.id)+")",inline=False)
-            e.set_footer(text="MDPD ACRP | Support Services")
+            e.set_author(name="Dallas Police Department",icon_url=DPD_DM_BADGE)
+            e.add_field(name="Status",value="Open • Awaiting support")
+            e.add_field(name="Support staff",value=" ".join(r.mention for r in staff_roles) or "Discord administrators",inline=False)
+            e.set_footer(text="HTRP | DPD Support Services")
             try:
                 msg=await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 try:await channel.delete(reason="Rollback incomplete support ticket")
                 except discord.HTTPException:LOG.warning("Could not roll back incomplete ticket channel %s",channel.id)
                 raise
+            if config.get("notify"):
+                try:
+                    destination=next((ch for ch in channels if isinstance(ch,discord.TextChannel) and str(ch.id)==config["notify"]),None)
+                    if destination is None:raise RuntimeError("Notification channel unavailable")
+                    notice=discord.Embed(title="New DPD support ticket",description="Reference #"+ticket+"\nPrivate channel: "+channel.mention,color=e.color,timestamp=discord.utils.utcnow())
+                    notice.set_author(name="Dallas Police Department",icon_url=DPD_DM_BADGE)
+                    notice.add_field(name="Status",value="Awaiting support")
+                    await destination.send(embed=notice,allowed_mentions=discord.AllowedMentions.none())
+                except (discord.HTTPException,RuntimeError):LOG.warning("Ticket %s created but notification failed",ticket)
             self.ticket_times[member.id]=time.monotonic()
             LOG.info("Support ticket %s created channel=%s requester=%s",ticket,channel.id,member.id)
             return ticket,channel,msg
@@ -662,6 +679,12 @@ class Control(commands.Bot):
         tab=request.query.get("tab","tickets")
         if tab=="roles" and admin:return response(await self.binding_panel(csrf,s[0]))
         if tab=="settings" and admin:return web.HTTPFound("/")
+        if tab=="ticket-settings" and admin:
+            config=self.settings.get("ticket_config",{})
+            channels=await m.guild.fetch_channels();roles=await m.guild.fetch_roles()
+            def options(items,key,default):
+                return "<option value=''>"+default+"</option>"+"".join("<option value='"+str(x.id)+"'"+(" selected" if str(x.id)==config.get(key) else "")+">"+escape(x.name)+"</option>" for x in items)
+            return response("<h1>Ticket System Configuration</h1><section class='card'><p>Configure where new private tickets are created, where staff receive embedded notifications, and which role can access new tickets. Existing tickets are not modified.</p><form method='post' action='/tools'>"+csrf+"<label>Notification channel<select name='notify'>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"notify","Disabled")+"</select></label><label>New ticket category<select name='category'>"+options([x for x in channels if isinstance(x,discord.CategoryChannel)],"category","Automatically create DPD category")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></section>")
         if tab=="tickets":
             return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request creates a numbered private Discord channel accessible to you and authorized support staff. Discord administrators can also access it.</p><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='1800' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></section>")
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
@@ -695,6 +718,16 @@ class Control(commands.Bot):
                 ticket,channel,msg=await self.create_support_ticket(m,subject,details,category)
                 return response("<h1>Ticket created</h1><p>Reference #"+ticket+"</p><a class='btn primary' href='"+escape(msg.jump_url,quote=True)+"'>Open private Discord support channel</a>")
             if not self.admin(m):raise RuntimeError("Administrator access required")
+            if action=="ticket-config":
+                channels=await g.fetch_channels();roles=await g.fetch_roles()
+                config={k:str(d.get(k,"")).strip() for k in ("notify","category","role")}
+                config["color"]=str(d.get("color","")).lstrip("#")
+                if not re.fullmatch(r"[0-9a-fA-F]{6}",config["color"]):raise RuntimeError("Invalid embed color")
+                if config["notify"] and not any(str(x.id)==config["notify"] and isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel and x.permissions_for(g.me).send_messages and x.permissions_for(g.me).embed_links for x in channels):raise RuntimeError("Invalid notification channel or missing bot permissions")
+                if config["category"] and not any(str(x.id)==config["category"] and isinstance(x,discord.CategoryChannel) for x in channels):raise RuntimeError("Invalid category")
+                if config["role"] and not any(str(x.id)==config["role"] and not x.is_default() and not x.managed and not x.name.startswith(PREFIX) for x in roles):raise RuntimeError("Invalid support role")
+                new={**self.settings,"ticket_config":config};save_settings(new);self.settings=new
+                return web.HTTPSeeOther("/tools?tab=ticket-settings")
             name=str(d.get("name","")).strip().lower()
             if not re.fullmatch(r"[a-z0-9_-]{1,32}",name) or name in {x[0] for x in COMMANDS}:raise RuntimeError("Invalid or reserved command name")
             async with self.custom_lock:
