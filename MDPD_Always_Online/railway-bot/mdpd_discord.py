@@ -32,7 +32,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("claim","Support staff","Claim the current ticket"),("close","Support staff","Close and retain the current ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("claim","Support staff","Claim the current ticket"),("close","Support staff","Close, archive and delete the current ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"⭐️Ran by DPD"}
 def load_settings():
@@ -568,18 +568,31 @@ class Control(commands.Bot):
                     await ch.send(embed=discord.Embed(title="Ticket claimed",description="Assigned to "+i.user.mention,color=0x3498db),allowed_mentions=discord.AllowedMentions.none())
                     await i.followup.send("Ticket claimed.",ephemeral=True)
                 else:
-                    requester=i.guild.get_member(int(owner))
-                    if requester is None:
-                        try:requester=await i.guild.fetch_member(int(owner))
-                        except discord.NotFound:pass
-                    if requester is not None:
-                        overwrite=ch.overwrites_for(requester)
-                        overwrite.view_channel=False
-                        overwrite.send_messages=False
-                        await ch.set_permissions(requester,overwrite=overwrite,reason="Support ticket closed")
-                    await ch.edit(name="closed-ticket-"+ticket,topic=ch.topic+"; closed")
-                    await ch.send(embed=discord.Embed(title="Ticket closed",description="Closed by "+i.user.mention+". Channel retained for staff records.",color=0x747f8d),allowed_mentions=discord.AllowedMentions.none())
-                    await i.followup.send("Ticket closed and retained for staff records.",ephemeral=True)
+                    import io
+                    requester=await self.fetch_user(int(owner))
+                    recipients={requester.id:requester,i.user.id:i.user}
+                    if claimed and int(claimed) not in recipients:
+                        recipients[int(claimed)]=await self.fetch_user(int(claimed))
+                    lines=["DPD Support Ticket #"+ticket,"Closed by "+str(i.user)+" ("+str(i.user.id)+")","Closed at "+str(discord.utils.utcnow()),""]
+                    async for message in ch.history(limit=None,oldest_first=True):
+                        lines.append("["+str(message.created_at)+"] "+str(message.author)+" ("+str(message.author.id)+"): "+message.content)
+                        for embed in message.embeds:
+                            lines.append("Embed: "+json.dumps(embed.to_dict(),ensure_ascii=False))
+                        for attachment in message.attachments:
+                            lines.append("Attachment: "+attachment.filename+" (original file not archived)")
+                    transcript="\n".join(lines).encode("utf-8")
+                    if len(transcript)>8*1024*1024:raise RuntimeError("Transcript exceeds archive limit. Ticket retained.")
+                    for recipient in recipients.values():
+                        try:
+                            archive=await recipient.send("Private ticket transcript #"+ticket,file=discord.File(io.BytesIO(transcript),filename="ticket-"+ticket+".txt"),allowed_mentions=discord.AllowedMentions.none())
+                            notice=discord.Embed(title="DPD | Support Ticket Closure",description="Ticket #"+ticket+" has been closed by "+str(i.user)+". Your private transcript is available below.",color=0x747f8d)
+                            view=discord.ui.View()
+                            view.add_item(discord.ui.Button(label="View Ticket Logs",url=archive.jump_url))
+                            await recipient.send(embed=notice,view=view,allowed_mentions=discord.AllowedMentions.none())
+                        except discord.HTTPException:
+                            raise RuntimeError("Could not deliver private logs to all recipients. Ticket retained; enable DMs and retry.")
+                    await ch.delete(reason="Support ticket closed and transcripts delivered by "+str(i.user))
+                    await i.followup.send("Ticket closed, transcripts delivered privately, and channel deleted.",ephemeral=True)
         except (RuntimeError,discord.HTTPException) as exc:
             await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Ticket action failed. Check bot permissions.",ephemeral=True)
     def ticket_panel_view(self):
