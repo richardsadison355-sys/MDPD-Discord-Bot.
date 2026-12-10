@@ -213,6 +213,7 @@ class Control(commands.Bot):
         await web.TCPSite(self.runner,"0.0.0.0",int(os.getenv("PORT","8080"))).start()
         LOG.info("Control center HTTP listener started")
     async def setup_hook(self):
+        self.add_view(self.ticket_panel_view())
         try:
             registered=await self.tree.sync(guild=self.ref)
             LOG.info("Registered %d guild slash commands",len(registered))
@@ -230,6 +231,8 @@ class Control(commands.Bot):
             BRAND_LOGO=str(self.user.avatar.with_size(256).with_format("png"))
         await self.change_presence(activity=discord.CustomActivity(name=self.settings["presence"]))
         LOG.info("Discord connected")
+        try:await self.publish_ticket_panel()
+        except (RuntimeError,discord.HTTPException) as exc:LOG.warning("Ticket panel unavailable: %s",str(exc))
         try:
             roles=await self.guild().fetch_roles()
             LOG.info("Original role catalog: %s",json.dumps([{"id":str(r.id),"name":r.name,"position":r.position} for r in sorted(roles,reverse=True) if not r.managed and not r.is_default() and not generated_name(r.name)],ensure_ascii=True))
@@ -537,6 +540,34 @@ class Control(commands.Bot):
         except discord.InvalidData:
             LOG.warning("Using supported cached channels for ticket routing in guild %s",guild.id)
             return list(guild.channels)
+    def ticket_panel_view(self):
+        view=discord.ui.View(timeout=None)
+        button=discord.ui.Button(label="Open Support Ticket",style=discord.ButtonStyle.primary,custom_id="dpd:open-support:v1")
+        async def open_ticket(i):
+            await i.response.defer(ephemeral=True,thinking=True)
+            try:
+                if i.guild_id!=self.guild_id or not isinstance(i.user,discord.Member):raise RuntimeError("Use the support panel in the server.")
+                expected=str(self.settings.get("ticket_config",{}).get("destination") or "1580594355281076254")
+                if str(i.channel_id)!=expected:raise RuntimeError("Use the current support announcement channel.")
+                ref,ch,_=await self.create_support_ticket(i.user,"Support request","Please describe your issue in this private channel.")
+                await i.followup.send("Your support ticket is ready: "+ch.mention,ephemeral=True)
+            except (RuntimeError,discord.HTTPException) as exc:
+                await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Unable to open ticket. Contact support staff.",ephemeral=True)
+        button.callback=open_ticket
+        view.add_item(button)
+        return view
+    async def publish_ticket_panel(self):
+        g=self.guild()
+        cid=int(self.settings.get("ticket_config",{}).get("destination") or "1580594355281076254")
+        ch=g.get_channel(cid) or await g.fetch_channel(cid)
+        if not isinstance(ch,discord.TextChannel) or ch.guild.id!=g.id or not ch.category_id:raise RuntimeError("Support announcement channel must be inside a category.")
+        e=discord.Embed(title="Dallas Police Department | Support Center",description="Need assistance or want to report a bug? Click **Open Support Ticket** below. A private channel will be created for you and authorized support staff.",color=0xd4af52)
+        e.set_footer(text="HTRP | DPD Support Services • Ticket panel")
+        async for msg in ch.history(limit=100):
+            if msg.author.id==self.user.id and any(x.footer.text=="HTRP | DPD Support Services • Ticket panel" for x in msg.embeds):
+                await msg.edit(embed=e,view=self.ticket_panel_view())
+                return
+        await ch.send(embed=e,view=self.ticket_panel_view(),allowed_mentions=discord.AllowedMentions.none())
     async def create_support_ticket(self,member,subject,details,category="General support",color=0xd4af52):
         g=self.guild()
         if not isinstance(member,discord.Member) or member.guild.id!=g.id or member.bot or member.pending:
@@ -572,14 +603,19 @@ class Control(commands.Bot):
             destination_id=str(config.get("destination") or "1580594355281076254")
             channel=next((ch for ch in channels if isinstance(ch,discord.TextChannel) and str(ch.id)==destination_id),None)
             if channel is None:raise RuntimeError("Configured ticket destination is unavailable.")
-            perms=channel.permissions_for(g.me)
-            if not (perms.view_channel and perms.send_messages and perms.embed_links):
-                raise RuntimeError("Bot cannot send embeds to the ticket destination.")
-            if channel.permissions_for(g.default_role).view_channel or any(not m.bot and not m.guild_permissions.administrator and not any(r.id in staff_ids for r in m.roles) for m in channel.members):
-                raise RuntimeError("Ticket destination must be restricted to authorized support staff.")
+            if not channel.category_id:raise RuntimeError("Support announcement channel must be inside a category.")
+            parent=next((c for c in channels if isinstance(c,discord.CategoryChannel) and c.id==channel.category_id),None)
+            if not parent:raise RuntimeError("Support category unavailable.")
+            if not parent.permissions_for(g.me).manage_channels:raise RuntimeError("Bot needs Manage Channels in the support category.")
+            if any(isinstance(c,discord.TextChannel) and c.topic and c.topic.startswith("dpd-support-owner:"+str(member.id)+";") for c in channels):
+                raise RuntimeError("You already have an open support ticket.")
             number=max(time.time_ns()//1_000_000,self.last_ticket_number+1)
             self.last_ticket_number=number
             ticket=str(number)
+            access=discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True,embed_links=True)
+            overwrites={g.default_role:discord.PermissionOverwrite(view_channel=False),member:access,g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True,embed_links=True,manage_channels=True)}
+            for role in staff_roles:overwrites[role]=access
+            channel=await g.create_text_channel("support-ticket-"+ticket,category=parent,overwrites=overwrites,topic="dpd-support-owner:"+str(member.id)+"; ticket:"+ticket,reason="Support ticket opened")
             e=discord.Embed(title="DPD Support Ticket #"+ticket,description=details[:3500]+("\n\nFull report attached." if len(details)>3500 else ""),color=int(config.get("color",format(color,"06x")),16),timestamp=discord.utils.utcnow())
             e.add_field(name="Subject",value=subject,inline=False)
             e.add_field(name="Category",value=category)
@@ -681,8 +717,8 @@ class Control(commands.Bot):
                 channels=await self.ticket_channels(m.guild);roles=await m.guild.fetch_roles()
                 def options(items,key,default):
                     return "<option value=''>"+default+"</option>"+"".join("<option value='"+str(x.id)+"'"+(" selected" if str(x.id)==config.get(key) else "")+">"+escape(x.name)+"</option>" for x in items)
-                configuration+="<details class='card ticket-disclosure' id='ticket-configuration'><summary>Ticket Configuration</summary><p>Ticket Destination Center: select an existing staff-only channel for all new tickets. No new channels are created.</p><form method='post' action='/tools'>"+csrf+"<label>Ticket destination channel<select name='destination' required>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"destination","Select a staff-only channel")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></details>"
-            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request is sent to the configured staff-only ticket destination. No individual channel is created.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option><option>Bug report</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='50000' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
+                configuration+="<details class='card ticket-disclosure' id='ticket-configuration'><summary>Ticket Configuration</summary><p>Ticket Announcement Channel: publish the Open Support Ticket button here. Private tickets are created in the same category.</p><form method='post' action='/tools'>"+csrf+"<label>Ticket announcement channel<select name='destination' required>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"destination","Select an announcement channel")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></details>"
+            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request creates a private channel under the support announcement category.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option><option>Bug report</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='50000' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
         editing=request.query.get("edit","")
         spec=self.custom.get(editing,{})
@@ -720,10 +756,11 @@ class Control(commands.Bot):
                 config["color"]=str(d.get("color","")).lstrip("#")
                 if not re.fullmatch(r"[0-9a-fA-F]{6}",config["color"]):raise RuntimeError("Invalid embed color")
                 destination=next((x for x in channels if str(x.id)==config["destination"] and isinstance(x,discord.TextChannel)),None)
-                if not destination or not destination.permissions_for(m).view_channel or not all(getattr(destination.permissions_for(g.me),p) for p in ("view_channel","send_messages","embed_links")) or destination.permissions_for(g.default_role).view_channel:
-                    raise RuntimeError("Select a staff-only destination with bot send and embed permissions.")
+                if not destination or not destination.permissions_for(m).view_channel or not all(getattr(destination.permissions_for(g.me),p) for p in ("view_channel","send_messages","embed_links")) or not destination.category_id:
+                    raise RuntimeError("Select an announcement channel inside a category with bot send and embed permissions.")
                 if config["role"] and not any(str(x.id)==config["role"] and not x.is_default() and not x.managed and not x.name.startswith(PREFIX) for x in roles):raise RuntimeError("Invalid support role")
                 new={**self.settings,"ticket_config":config};save_settings(new);self.settings=new
+                await self.publish_ticket_panel()
                 return web.HTTPSeeOther("/tools?tab=tickets&saved=1#ticket-configuration")
             name=str(d.get("name","")).strip().lower()
             if not re.fullmatch(r"[a-z0-9_-]{1,32}",name) or name in {x[0] for x in COMMANDS}:raise RuntimeError("Invalid or reserved command name")
