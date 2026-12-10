@@ -32,7 +32,7 @@ CHANNELS={
 "Patrol":[("patrol-chat",2,2),("report-writing",2,2),("radio-information",2,5)],
 "Supervisors":[("supervisor-chat",3,3),("lieutenant-office",4,4)],
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
-COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
+COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("claim","Support staff","Claim the current ticket"),("close","Support staff","Close and retain the current ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
 def defaults():return {"enabled":True,"interval":60,"presence":"⭐️Ran by DPD"}
 def load_settings():
@@ -214,6 +214,7 @@ class Control(commands.Bot):
         LOG.info("Control center HTTP listener started")
     async def setup_hook(self):
         self.add_view(self.ticket_panel_view())
+        self.add_view(self.ticket_manage_view())
         try:
             registered=await self.tree.sync(guild=self.ref)
             LOG.info("Registered %d guild slash commands",len(registered))
@@ -538,6 +539,49 @@ class Control(commands.Bot):
         except discord.InvalidData:
             LOG.warning("Using supported cached channels for ticket routing in guild %s",guild.id)
             return list(guild.channels)
+    def ticket_manage_view(self):
+        view=discord.ui.View(timeout=None)
+        for action,label,style in (("claim","Claim Ticket",discord.ButtonStyle.primary),("close","Close Ticket",discord.ButtonStyle.danger)):
+            button=discord.ui.Button(label=label,style=style,custom_id="dpd:ticket:"+action+":v1")
+            async def callback(i,action=action):
+                await self.manage_ticket(i,action)
+            button.callback=callback
+            view.add_item(button)
+        return view
+    async def manage_ticket(self,i,action):
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:
+            if i.guild_id!=self.guild_id or not isinstance(i.user,discord.Member) or not isinstance(i.channel,discord.TextChannel):
+                raise RuntimeError("Use this inside a support ticket.")
+            async with self.ticket_lock:
+                ch=await i.guild.fetch_channel(i.channel.id)
+                match=re.fullmatch(r"dpd-support-owner:([0-9]+); ticket:([0-9]+)(?:; claimed:([0-9]+))?(; closed)?",ch.topic or "")
+                if not match:raise RuntimeError("This is not a support ticket channel.")
+                owner,ticket,claimed,closed=match.groups()
+                support=str(self.settings.get("ticket_config",{}).get("role") or os.getenv("DISCORD_SUPPORT_ROLE_ID","")).strip()
+                staff=self.admin(i.user) or any(str(r.id)==support and not r.is_default() and not r.managed for r in i.user.roles)
+                if not staff:raise RuntimeError("Only authorized support staff can claim or close tickets.")
+                if closed:raise RuntimeError("This ticket is already closed.")
+                if action=="claim":
+                    if claimed:raise RuntimeError("This ticket has already been claimed.")
+                    await ch.edit(topic=ch.topic+"; claimed:"+str(i.user.id))
+                    await ch.send(embed=discord.Embed(title="Ticket claimed",description="Assigned to "+i.user.mention,color=0x3498db),allowed_mentions=discord.AllowedMentions.none())
+                    await i.followup.send("Ticket claimed.",ephemeral=True)
+                else:
+                    requester=i.guild.get_member(int(owner))
+                    if requester is None:
+                        try:requester=await i.guild.fetch_member(int(owner))
+                        except discord.NotFound:pass
+                    if requester is not None:
+                        overwrite=ch.overwrites_for(requester)
+                        overwrite.view_channel=False
+                        overwrite.send_messages=False
+                        await ch.set_permissions(requester,overwrite=overwrite,reason="Support ticket closed")
+                    await ch.edit(name="closed-ticket-"+ticket,topic=ch.topic+"; closed")
+                    await ch.send(embed=discord.Embed(title="Ticket closed",description="Closed by "+i.user.mention+". Channel retained for staff records.",color=0x747f8d),allowed_mentions=discord.AllowedMentions.none())
+                    await i.followup.send("Ticket closed and retained for staff records.",ephemeral=True)
+        except (RuntimeError,discord.HTTPException) as exc:
+            await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Ticket action failed. Check bot permissions.",ephemeral=True)
     def ticket_panel_view(self):
         view=discord.ui.View(timeout=None)
         button=discord.ui.Button(label="Open Support Ticket",style=discord.ButtonStyle.primary,custom_id="dpd:open-support:v1")
@@ -606,7 +650,7 @@ class Control(commands.Bot):
             parent=next((c for c in channels if isinstance(c,discord.CategoryChannel) and c.id==channel.category_id),None)
             if not parent:raise RuntimeError("Support category unavailable.")
             if not parent.permissions_for(g.me).manage_channels:raise RuntimeError("Bot needs Manage Channels in the support category.")
-            if any(isinstance(c,discord.TextChannel) and c.topic and c.topic.startswith("dpd-support-owner:"+str(member.id)+";") for c in channels):
+            if any(isinstance(c,discord.TextChannel) and c.topic and c.topic.startswith("dpd-support-owner:"+str(member.id)+";") and not c.topic.endswith("; closed") for c in channels):
                 raise RuntimeError("You already have an open support ticket.")
             number=max(time.time_ns()//1_000_000,self.last_ticket_number+1)
             self.last_ticket_number=number
@@ -625,9 +669,9 @@ class Control(commands.Bot):
             e.set_footer(text="HTRP | DPD Support Services")
             if len(details)>3500:
                 import io
-                msg=await channel.send(embed=e,file=discord.File(io.BytesIO(details.encode("utf-8")),filename="ticket-"+ticket+".txt"),allowed_mentions=discord.AllowedMentions.none())
+                msg=await channel.send(embed=e,file=discord.File(io.BytesIO(details.encode("utf-8")),filename="ticket-"+ticket+".txt"),view=self.ticket_manage_view(),allowed_mentions=discord.AllowedMentions.none())
             else:
-                msg=await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                msg=await channel.send(embed=e,view=self.ticket_manage_view(),allowed_mentions=discord.AllowedMentions.none())
             self.ticket_times[member.id]=time.monotonic()
             LOG.info("Support ticket %s created channel=%s requester=%s",ticket,channel.id,member.id)
             return ticket,channel,msg
@@ -980,6 +1024,12 @@ class Control(commands.Bot):
                 await i.followup.send("Ticket #"+ref+" submitted to support staff.",ephemeral=True)
             except (RuntimeError,discord.HTTPException) as exc:
                 await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Could not create the ticket. Check bot permissions or contact an administrator.",ephemeral=True)
+        @self.tree.command(name="claim",description="Claim the current support ticket",guild=self.ref)
+        async def claim_ticket(i:discord.Interaction):
+            await self.manage_ticket(i,"claim")
+        @self.tree.command(name="close",description="Close the current support ticket",guild=self.ref)
+        async def close_ticket(i:discord.Interaction):
+            await self.manage_ticket(i,"close")
         @self.tree.command(name="ban",description="Ban a server member",guild=self.ref)
         @app_commands.default_permissions(ban_members=True)
         async def ban(i:discord.Interaction,user:discord.Member,reason:str="No reason provided"):
