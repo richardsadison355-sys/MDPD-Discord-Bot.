@@ -812,8 +812,8 @@ class Control(commands.Bot):
         async def discipline_command(i,user,reason,action,record_id=None):
             await i.response.defer(ephemeral=True,thinking=True)
             try:
-                if i.guild_id!=self.guild_id or user.bot or user.id==i.user.id:
-                    raise RuntimeError("Select another personnel member in the department server.")
+                if i.guild_id!=self.guild_id or user.bot:
+                    raise RuntimeError("Select a personnel member in the department server.")
                 reason=reason.strip()
                 if not 1<=len(reason)<=500:raise RuntimeError("Enter a reason between 1 and 500 characters.")
                 payload={"guild_id":str(i.guild_id),"actor":str(i.user.id),"member":str(user.id),"interaction":str(i.id),"action":action,"reason":reason}
@@ -822,11 +822,13 @@ class Control(commands.Bot):
                 sid=result["record_id"];count=result["active_strikes"]
                 issued=action=="strike"
                 title="Disciplinary strike issued" if issued else "Disciplinary strike removed"
+                if result.get("self_test"):title="Official self-test strike issued" if issued else "Official self-test strike removed"
                 if not result.get("duplicate"):
                     embed=discord.Embed(title=title,description="Dallas Police Department · Heart of Texas Roleplay\nOffice of Command Staff",color=0xa62632 if issued else 0x236b50)
                     embed.add_field(name="Record",value=f"DISC-{sid}",inline=True)
                     embed.add_field(name="Active strikes",value=str(count),inline=True)
                     embed.add_field(name="Reason",value=reason,inline=False)
+                    if result.get("self_test"):embed.add_field(name="Test record",value="Official integration test. This is an active test strike until cleared with /remove-strike.",inline=False) if issued else embed.add_field(name="Test record",value="Official integration test cleared.",inline=False)
                     embed.add_field(name="Command member",value=i.user.display_name,inline=False)
                     embed.add_field(name="Personnel portal",value=PORTAL,inline=False)
                     embed.set_footer(text="Roleplay personnel record • "+("Active strikes block promotions." if count else "No active strike restriction; other requirements apply."))
