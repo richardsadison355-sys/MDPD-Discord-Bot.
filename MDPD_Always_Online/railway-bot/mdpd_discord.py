@@ -16,6 +16,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 LOG=logging.getLogger("mdpd")
 PORTAL="https://mdpd-production.up.railway.app"
 BRAND_LOGO=""
+DPD_DM_BADGE=PORTAL+"/dpd-badge-approved.png?v=dpd-dm-20261210"
+DPD_DM_BANNER=PORTAL+"/mdpd-homepage-banner.jpg?v=dpd-dm-20261210"
+def dpd_dm_brand(embed,author="Dallas Police Department"):
+    embed.set_author(name=author,icon_url=DPD_DM_BADGE)
+    embed.set_thumbnail(url=DPD_DM_BADGE)
+    embed.set_image(url=DPD_DM_BANNER)
+    return embed
 RANKS={"Cadet":0,"Probie":1,"Officer":2,"Senior Police Officer":2,"Police Corporal":2,"Sergeant":3,"LT":4,"Captain":5,"Police Commander":6,"Deputy Chief":6,"Assistant Chief of Police":7,"Chief":7}
 PREFIX="MDPD | "
 CHANNELS={
@@ -596,7 +603,7 @@ class Control(commands.Bot):
                         else:await i.followup.send(msg,ephemeral=spec["private"],allowed_mentions=discord.AllowedMentions.none())
                         sent+=1
                     elif kind=="dm":
-                        await i.user.send(expand(n["text"]),allowed_mentions=discord.AllowedMentions.none())
+                        await i.user.send(embed=dpd_dm_brand(discord.Embed(description=expand(n["text"]),color=0x102b4d)),allowed_mentions=discord.AllowedMentions.none())
                     elif kind=="ticket":
                         actor=await self.guild().fetch_member(i.user.id)
                         ref,channel,_=await self.create_support_ticket(actor,"Support request /"+name,expand(n["text"]),color=int(n["color"],16))
@@ -824,7 +831,7 @@ class Control(commands.Bot):
                     embed.add_field(name="Personnel portal",value=PORTAL,inline=False)
                     embed.set_footer(text="Roleplay personnel record • "+("Active strikes block promotions." if count else "No active strike restriction; other requirements apply."))
                     try:
-                        await user.send(embed=embed,allowed_mentions=discord.AllowedMentions.none())
+                        await user.send(embed=dpd_dm_brand(embed),allowed_mentions=discord.AllowedMentions.none())
                         dm="Member notified by DM."
                     except discord.HTTPException:
                         dm="Website updated, but Discord could not deliver the DM."
@@ -905,7 +912,7 @@ class Control(commands.Bot):
                 return "Role removed: "+role.name
             await self.moderation_action(i,"manage_roles",run,user,role,captain=True)
         @self.tree.command(name="say",description="Send a plain message or colored embed",guild=self.ref)
-        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
+        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("DPD navy","102b4d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
         async def say(i:discord.Interaction,message:str,embed:bool=False,color:str="23573d"):
             async def run():
                 if not i.channel or not isinstance(i.user,discord.Member):raise RuntimeError("Use a server text channel.")
@@ -922,9 +929,9 @@ class Control(commands.Bot):
                 return "Message sent."
             await self.moderation_action(i,"manage_messages",run,captain=True)
         @self.tree.command(name="dm",description="Send a branded direct message to a server member",guild=self.ref)
-        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("ACRP green","23573d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
+        @app_commands.choices(color=[app_commands.Choice(name=n,value=v) for n,v in [("DPD navy","102b4d"),("Gold","d4af52"),("Blue","3498db"),("Red","e74c3c"),("Orange","e67e22"),("Purple","9b59b6"),("Black","202225"),("White","ffffff")]])
         @app_commands.choices(author=[app_commands.Choice(name=label,value=key) for key,label in {"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}.items()])
-        async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="23573d",author:str="self"):
+        async def dm(i:discord.Interaction,user:discord.Member,message:str,embed:bool=False,color:str="102b4d",author:str="self"):
             authors={"self":"Post as yourself","command":"Office of Command Staff","chief":"Office of the Chief of Police","ia":"Internal Affairs Division","hr":"Human Resources Division","training":"Training & Academy Division","fto":"Field Training Division","patrol":"Patrol Division","support":"Technical Support","admin":"Department Administration"}
             if author not in authors:return await i.response.send_message("Invalid author selection.",ephemeral=True)
             await i.response.defer(ephemeral=True,thinking=True)
@@ -943,13 +950,10 @@ class Control(commands.Bot):
                 return await i.followup.send("Please wait one minute before sending another direct message to or from this account.",ephemeral=True)
             self.dm_times[("sender",i.user.id)]=now;self.dm_times[("recipient",user.id)]=now
             try:
-                icon=g.icon or (self.user.display_avatar if self.user else None)
-                brand=discord.Embed(color=int(color,16) if embed else 0x23573d)
+                brand=discord.Embed(color=int(color,16) if embed else 0x102b4d)
                 author_label=i.user.display_name if author=="self" else authors[author]
-                if icon:brand.set_author(name=author_label,icon_url=str(icon.with_size(128)))
-                else:brand.set_author(name=author_label)
-                brand.set_footer(text=g.name)
-                brand.set_image(url=PORTAL+"/acrp-logo.png")
+                dpd_dm_brand(brand,author_label)
+                brand.set_footer(text="Dallas Police Department · Heart of Texas Roleplay")
                 if embed:
                     brand.description=message
                     await user.send(embed=brand,allowed_mentions=discord.AllowedMentions.none())
