@@ -546,7 +546,7 @@ class Control(commands.Bot):
         if not subject:raise RuntimeError("Enter a ticket subject.")
         if len(subject)>120:raise RuntimeError("Ticket subject must be 120 characters or fewer.")
         if not details:raise RuntimeError("Enter the ticket details.")
-        if len(details)>3000:raise RuntimeError("Ticket details must be 3,000 characters or fewer.")
+        if len(details)>50000:raise RuntimeError("Ticket details exceed 50,000 characters. Please split the report into separate tickets.")
         categories=("General support","Technical issue","Personnel assistance","Report an issue","Bug report")
         category_key=str(category or "General support").strip().casefold()
         category=next((c for c in categories if c.casefold()==category_key),None)
@@ -580,7 +580,7 @@ class Control(commands.Bot):
             number=max(time.time_ns()//1_000_000,self.last_ticket_number+1)
             self.last_ticket_number=number
             ticket=str(number)
-            e=discord.Embed(title="DPD Support Ticket #"+ticket,description=details,color=int(config.get("color",format(color,"06x")),16),timestamp=discord.utils.utcnow())
+            e=discord.Embed(title="DPD Support Ticket #"+ticket,description=details[:3500]+("\n\nFull report attached." if len(details)>3500 else ""),color=int(config.get("color",format(color,"06x")),16),timestamp=discord.utils.utcnow())
             e.add_field(name="Subject",value=subject,inline=False)
             e.add_field(name="Category",value=category)
             e.add_field(name="Submitted by",value=str(member)+" ("+str(member.id)+")",inline=False)
@@ -588,7 +588,11 @@ class Control(commands.Bot):
             e.add_field(name="Status",value="Open • Awaiting support")
             e.add_field(name="Support staff",value=" ".join(r.mention for r in staff_roles) or "Discord administrators",inline=False)
             e.set_footer(text="HTRP | DPD Support Services")
-            msg=await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
+            if len(details)>3500:
+                import io
+                msg=await channel.send(embed=e,file=discord.File(io.BytesIO(details.encode("utf-8")),filename="ticket-"+ticket+".txt"),allowed_mentions=discord.AllowedMentions.none())
+            else:
+                msg=await channel.send(embed=e,allowed_mentions=discord.AllowedMentions.none())
             self.ticket_times[member.id]=time.monotonic()
             LOG.info("Support ticket %s created channel=%s requester=%s",ticket,channel.id,member.id)
             return ticket,channel,msg
@@ -678,7 +682,7 @@ class Control(commands.Bot):
                 def options(items,key,default):
                     return "<option value=''>"+default+"</option>"+"".join("<option value='"+str(x.id)+"'"+(" selected" if str(x.id)==config.get(key) else "")+">"+escape(x.name)+"</option>" for x in items)
                 configuration+="<details class='card ticket-disclosure' id='ticket-configuration'><summary>Ticket Configuration</summary><p>Ticket Destination Center: select an existing staff-only channel for all new tickets. No new channels are created.</p><form method='post' action='/tools'>"+csrf+"<label>Ticket destination channel<select name='destination' required>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"destination","Select a staff-only channel")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></details>"
-            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request is sent to the configured staff-only ticket destination. No individual channel is created.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option><option>Bug report</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='3000' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
+            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request is sent to the configured staff-only ticket destination. No individual channel is created.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option><option>Bug report</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='50000' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
         editing=request.query.get("edit","")
         spec=self.custom.get(editing,{})
