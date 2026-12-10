@@ -605,20 +605,58 @@ class Control(commands.Bot):
             if str(i.channel_id)!=expected:
                 return await i.response.send_message("Use the current support announcement channel.",ephemeral=True)
             bot=self
-            class SupportRequest(discord.ui.Modal,title="Support Ticket Request"):
-                reason=discord.ui.TextInput(label="Reason for ticket",placeholder="Bug report, personnel assistance, technical issue...",max_length=120)
-                details=discord.ui.TextInput(label="Describe your issue",placeholder="Explain what happened and what help you need.",style=discord.TextStyle.paragraph,max_length=3000)
-                steps=discord.ui.TextInput(label="Steps taken / troubleshooting",placeholder="What have you already tried? Enter N/A if applicable.",style=discord.TextStyle.paragraph,max_length=1000,required=False)
-                outcome=discord.ui.TextInput(label="Expected outcome",placeholder="How can our support team help resolve this?",style=discord.TextStyle.paragraph,max_length=1000,required=False)
+            class IncidentDetails(discord.ui.Modal,title="Bug Report — Incident Details"):
+                incident_date=discord.ui.TextInput(label="Date of Incident",placeholder="MM/DD/YYYY",max_length=30)
+                incident_time=discord.ui.TextInput(label="Time & Time Zone",placeholder="Example: 8:30 PM EST",max_length=60)
+                feature=discord.ui.TextInput(label="Affected Command or Feature",style=discord.TextStyle.paragraph,max_length=1000)
+                severity=discord.ui.TextInput(label="Bug Severity",placeholder="Low / Moderate / High / Critical",max_length=20)
+                def __init__(self,identity,owner_id):
+                    super().__init__()
+                    self.identity=identity
+                    self.owner_id=owner_id
                 async def on_submit(self,interaction):
+                    if interaction.user.id!=self.owner_id:
+                        return await interaction.response.send_message("This form belongs to another member.",ephemeral=True)
+                    severity=self.severity.value.strip().title()
+                    if severity not in ("Low","Moderate","High","Critical"):
+                        retry=discord.ui.View(timeout=300)
+                        button=discord.ui.Button(label="Correct Incident Details",style=discord.ButtonStyle.primary)
+                        async def correct(j):
+                            if j.user.id!=self.owner_id:return await j.response.send_message("This form belongs to another member.",ephemeral=True)
+                            modal=IncidentDetails(self.identity,self.owner_id)
+                            modal.incident_date.default=self.incident_date.value
+                            modal.incident_time.default=self.incident_time.value
+                            modal.feature.default=self.feature.value
+                            modal.severity.default=self.severity.value
+                            await j.response.send_modal(modal)
+                        button.callback=correct
+                        retry.add_item(button)
+                        return await interaction.response.send_message("Select Low, Moderate, High or Critical.",view=retry,ephemeral=True)
                     await interaction.response.defer(ephemeral=True,thinking=True)
                     try:
-                        report="**Reason for ticket:** "+self.reason.value+"\n\n**Issue description:**\n"+self.details.value+"\n\n**Steps already taken:**\n"+(self.steps.value or "N/A")+"\n\n**Expected outcome:**\n"+(self.outcome.value or "Not specified")
-                        ref,ch,_=await bot.create_support_ticket(interaction.user,self.reason.value,report)
-                        await interaction.followup.send("Thank you for completing the support request. Your ticket is ready: "+ch.mention,ephemeral=True)
+                        report=self.identity+"\n\n**Date of Incident:** "+self.incident_date.value+"\n**Time & Time Zone:** "+self.incident_time.value+"\n**Affected Command or Feature:** "+self.feature.value+"\n**Bug Severity:** "+severity
+                        ref,ch,_=await bot.create_support_ticket(interaction.user,"Bug report — "+severity,report,"Bug report")
+                        await interaction.followup.send("Thank you for completing the report. Your ticket is ready: "+ch.mention,ephemeral=True)
                     except (RuntimeError,discord.HTTPException) as exc:
                         await interaction.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Unable to open ticket. Contact support staff.",ephemeral=True)
-            await i.response.send_modal(SupportRequest())
+            class SupportRequest(discord.ui.Modal,title="Bug Report — Personnel Details"):
+                username=discord.ui.TextInput(label="Discord Username",max_length=100)
+                rank=discord.ui.TextInput(label="Departmental Rank",max_length=100)
+                callsign=discord.ui.TextInput(label="Assigned Callsign",max_length=50)
+                async def on_submit(self,interaction):
+                    identity="**Discord Username:** "+self.username.value+"\n**Departmental Rank:** "+self.rank.value+"\n**Assigned Callsign:** "+self.callsign.value
+                    owner_id=interaction.user.id
+                    view=discord.ui.View(timeout=300)
+                    next_button=discord.ui.Button(label="Continue to Incident Details",style=discord.ButtonStyle.primary)
+                    async def next_step(j):
+                        if j.user.id!=owner_id:return await j.response.send_message("This form belongs to another member.",ephemeral=True)
+                        await j.response.send_modal(IncidentDetails(identity,owner_id))
+                    next_button.callback=next_step
+                    view.add_item(next_button)
+                    await interaction.response.send_message("Step 1 of 2 completed. Continue to fill out the incident details so we can better assist you.",view=view,ephemeral=True)
+            modal=SupportRequest()
+            modal.username.default=str(i.user)
+            await i.response.send_modal(modal)
         button.callback=open_ticket
         view.add_item(button)
         return view
