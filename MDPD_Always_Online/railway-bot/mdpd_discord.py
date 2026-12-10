@@ -596,8 +596,12 @@ class Control(commands.Bot):
             story.append(Paragraph("Support Ticket Transcript",heading))
             for line in lines[:3]:story.append(Paragraph(clean(line),meta))
             story.append(Spacer(1,12))
-            story.append(Paragraph("<b>Conversation record</b>",meta))
+            story.append(Paragraph("<b>Incident details</b>",meta))
             for line in lines[4:]:
+                if line=="__DPD_CONVERSATION_SECTION__":
+                    story.append(Spacer(1,12))
+                    story.append(Paragraph("<b>Ticket conversation</b>",meta))
+                    continue
                 if not line:continue
                 story.append(Paragraph(clean(line),body))
             doc.build(story,onFirstPage=page,onLaterPages=page)
@@ -642,13 +646,29 @@ class Control(commands.Bot):
                     recipients={requester.id:requester,i.user.id:i.user}
                     if claimed and int(claimed) not in recipients:
                         recipients[int(claimed)]=await self.fetch_user(int(claimed))
-                    lines=["DPD Support Ticket #"+ticket,"Closed by "+str(i.user)+" ("+str(i.user.id)+")","Closed at "+str(discord.utils.utcnow()),""]
+                    claimant=recipients.get(int(claimed)) if claimed else None
+                    lines=["DPD Support Ticket #"+ticket,"Claimed by: "+(str(claimant) if claimant else "Unclaimed"),"",""]
+                    incident=[]
+                    conversation=[]
                     async for message in ch.history(limit=None,oldest_first=True):
-                        lines.append("["+str(message.created_at)+"] "+str(message.author)+" ("+str(message.author.id)+"): "+message.content)
-                        for embed in message.embeds:
-                            lines.append("Embed: "+json.dumps(embed.to_dict(),ensure_ascii=False))
+                        if message.author.id==self.user.id:
+                            for embed in message.embeds:
+                                if embed.title=="DPD Support Ticket #"+ticket:
+                                    details=embed.description or ""
+                                    for attachment in message.attachments:
+                                        if attachment.filename=="ticket-"+ticket+".txt":
+                                            details=(await attachment.read()).decode("utf-8",errors="replace")
+                                            break
+                                    incident.append(details.replace("**",""))
+                            continue
+                        if message.author.bot or message.webhook_id:continue
+                        if message.content:
+                            conversation.append("["+message.created_at.strftime("%m/%d/%Y %H:%M UTC")+"] "+str(message.author)+": "+message.content)
                         for attachment in message.attachments:
-                            lines.append("Attachment: "+attachment.filename+" (original file not archived)")
+                            conversation.append(str(message.author)+": [Attachment: "+attachment.filename+"]")
+                    lines.extend(incident or ["Incident details unavailable."])
+                    lines.append("__DPD_CONVERSATION_SECTION__")
+                    lines.extend(conversation or ["No conversation messages recorded."])
                     try:
                         transcript=await self.ticket_transcript_pdf(ticket,lines)
                     except Exception:
