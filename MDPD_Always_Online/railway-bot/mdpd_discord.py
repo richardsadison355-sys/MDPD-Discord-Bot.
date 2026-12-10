@@ -552,11 +552,19 @@ class Control(commands.Bot):
                 try:
                     async with session.get(url) as response:
                         response.raise_for_status()
-                        raw=await response.content.read(5*1024*1024+1)
-                        if len(raw)>5*1024*1024:raise ValueError("Image too large")
-                        reader=ImageReader(io.BytesIO(raw))
-                        reader.getSize()
-                        assets[key]=raw
+                        raw=bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            raw.extend(chunk)
+                            if len(raw)>5*1024*1024:raise ValueError("Image too large")
+                        from PIL import Image as PILImage
+                        with PILImage.open(io.BytesIO(raw)) as source:
+                            source.load()
+                            source.thumbnail((1600,800))
+                            normalized=io.BytesIO()
+                            source.convert("RGBA").save(normalized,format="PNG")
+                        data=normalized.getvalue()
+                        ImageReader(io.BytesIO(data)).getRGBData()
+                        assets[key]=data
                 except Exception as exc:LOG.warning("Transcript branding %s unavailable: %s",key,type(exc).__name__)
         def render():
             out=io.BytesIO()
@@ -594,7 +602,12 @@ class Control(commands.Bot):
                 story.append(Paragraph(clean(line),body))
             doc.build(story,onFirstPage=page,onLaterPages=page)
             return out.getvalue()
-        return await asyncio.to_thread(render)
+        try:
+            return await asyncio.to_thread(render)
+        except Exception:
+            LOG.exception("Branded PDF rendering failed; retrying without images")
+            assets.clear()
+            return await asyncio.to_thread(render)
     def ticket_manage_view(self):
         view=discord.ui.View(timeout=None)
         for action,label,style in (("claim","Claim Ticket",discord.ButtonStyle.primary),("close","Close Ticket",discord.ButtonStyle.danger)):
@@ -636,7 +649,11 @@ class Control(commands.Bot):
                             lines.append("Embed: "+json.dumps(embed.to_dict(),ensure_ascii=False))
                         for attachment in message.attachments:
                             lines.append("Attachment: "+attachment.filename+" (original file not archived)")
-                    transcript=await self.ticket_transcript_pdf(ticket,lines)
+                    try:
+                        transcript=await self.ticket_transcript_pdf(ticket,lines)
+                    except Exception:
+                        LOG.exception("Ticket PDF generation failed")
+                        raise RuntimeError("Unable to generate PDF transcript. Ticket retained; contact an administrator.")
                     if len(transcript)>8*1024*1024:raise RuntimeError("Transcript exceeds archive limit. Ticket retained.")
                     for recipient in recipients.values():
                         try:
@@ -649,8 +666,8 @@ class Control(commands.Bot):
                             await recipient.send(embed=notice,view=view,allowed_mentions=discord.AllowedMentions.none())
                         except discord.HTTPException:
                             raise RuntimeError("Could not deliver private logs to all recipients. Ticket retained; enable DMs and retry.")
+                    await i.followup.send("PDF transcripts delivered. Deleting ticket channel now.",ephemeral=True)
                     await ch.delete(reason="Support ticket closed and transcripts delivered by "+str(i.user))
-                    await i.followup.send("Ticket closed, transcripts delivered privately, and channel deleted.",ephemeral=True)
         except (RuntimeError,discord.HTTPException) as exc:
             await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Ticket action failed. Check bot permissions.",ephemeral=True)
     def ticket_panel_view(self):
