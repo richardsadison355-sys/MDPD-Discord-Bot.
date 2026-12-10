@@ -263,6 +263,32 @@ class Control(commands.Bot):
                     LOG.info("Ticket release announcement present in channel %s",channel.id)
         except Exception:
             LOG.exception("Ticket release announcement failed")
+        try:
+            if not getattr(self,"welcome_test_sent",False):
+                g=self.guild()
+                members=await g.query_members(query="adison6",limit=100)
+                matches=[m for m in members if m.name.lower()=="adison6"]
+                if len(matches)!=1:
+                    LOG.warning("Welcome test skipped: exact username adison6 not uniquely found")
+                else:
+                    member=matches[0]
+                    channel=await g.fetch_channel(1577449479714373762)
+                    marker="DPD Welcome Test | 2026-12-10"
+                    found=False
+                    async for message in channel.history(limit=200):
+                        if message.author.id==self.user.id and any(e.footer.text==marker for e in message.embeds):
+                            found=True
+                            break
+                    if not found:
+                        e=discord.Embed(title="Welcome to Dallas Police Department!",description="Welcome to HTRP | Dallas Police Department Official Server, "+member.mention+"! We are glad to have you here.\n\n*This is a test welcome message.*",color=0xFF69B4)
+                        e.set_thumbnail(url=DPD_DM_BADGE)
+                        e.set_image(url=DPD_DM_BANNER)
+                        e.set_footer(text=marker)
+                        await channel.send(content=member.mention,embed=e,allowed_mentions=discord.AllowedMentions(everyone=False,roles=False,users=[member],replied_user=False))
+                    self.welcome_test_sent=True
+                    LOG.info("Welcome test present in channel %s",channel.id)
+        except Exception:
+            LOG.exception("Welcome test failed")
     async def on_member_join(self,member):
         if member.guild.id!=self.guild_id:return
         try:
