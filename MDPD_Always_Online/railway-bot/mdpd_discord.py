@@ -275,10 +275,17 @@ class Control(commands.Bot):
                     channel=await g.fetch_channel(1577449479714373762)
                     marker="DPD Welcome Test | 2026-12-10"
                     found=False
-                    async for message in channel.history(limit=200):
-                        if message.author.id==self.user.id and any(e.footer.text==marker for e in message.embeds):
-                            found=True
-                            break
+                    async for message in channel.history(limit=None):
+                        if message.author.id==self.user.id:
+                            for embed in message.embeds:
+                                if embed.footer.text==marker:
+                                    if embed.color!=discord.Colour(0xD4AF37):
+                                        embed.color=discord.Colour(0xD4AF37)
+                                        await message.edit(embed=embed,allowed_mentions=discord.AllowedMentions.none())
+                                        LOG.info("Existing welcome test recolored gold: %s",message.id)
+                                    found=True
+                                    break
+                        if found:break
                     if not found:
                         e=discord.Embed(title="Welcome to Dallas Police Department!",description="Welcome to HTRP | Dallas Police Department Official Server, "+member.mention+"! We are glad to have you here.\n\n*This is a test welcome message.*",color=0xD4AF37)
                         e.set_thumbnail(url=DPD_DM_BADGE)
