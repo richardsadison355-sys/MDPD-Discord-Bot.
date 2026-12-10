@@ -599,15 +599,26 @@ class Control(commands.Bot):
         view=discord.ui.View(timeout=None)
         button=discord.ui.Button(label="Open Support Ticket",style=discord.ButtonStyle.primary,custom_id="dpd:open-support:v1")
         async def open_ticket(i):
-            await i.response.defer(ephemeral=True,thinking=True)
-            try:
-                if i.guild_id!=self.guild_id or not isinstance(i.user,discord.Member):raise RuntimeError("Use the support panel in the server.")
-                expected=str(self.settings.get("ticket_config",{}).get("destination") or "1580594355281076254")
-                if str(i.channel_id)!=expected:raise RuntimeError("Use the current support announcement channel.")
-                ref,ch,_=await self.create_support_ticket(i.user,"Support request","Please describe your issue in this private channel.")
-                await i.followup.send("Your support ticket is ready: "+ch.mention,ephemeral=True)
-            except (RuntimeError,discord.HTTPException) as exc:
-                await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Unable to open ticket. Contact support staff.",ephemeral=True)
+            if i.guild_id!=self.guild_id or not isinstance(i.user,discord.Member):
+                return await i.response.send_message("Use the support panel in the server.",ephemeral=True)
+            expected=str(self.settings.get("ticket_config",{}).get("destination") or "1580594355281076254")
+            if str(i.channel_id)!=expected:
+                return await i.response.send_message("Use the current support announcement channel.",ephemeral=True)
+            bot=self
+            class SupportRequest(discord.ui.Modal,title="Support Ticket Request"):
+                reason=discord.ui.TextInput(label="Reason for ticket",placeholder="Bug report, personnel assistance, technical issue...",max_length=120)
+                details=discord.ui.TextInput(label="Describe your issue",placeholder="Explain what happened and what help you need.",style=discord.TextStyle.paragraph,max_length=3000)
+                steps=discord.ui.TextInput(label="Steps taken / troubleshooting",placeholder="What have you already tried? Enter N/A if applicable.",style=discord.TextStyle.paragraph,max_length=1000,required=False)
+                outcome=discord.ui.TextInput(label="Expected outcome",placeholder="How can our support team help resolve this?",style=discord.TextStyle.paragraph,max_length=1000,required=False)
+                async def on_submit(self,interaction):
+                    await interaction.response.defer(ephemeral=True,thinking=True)
+                    try:
+                        report="**Reason for ticket:** "+self.reason.value+"\n\n**Issue description:**\n"+self.details.value+"\n\n**Steps already taken:**\n"+(self.steps.value or "N/A")+"\n\n**Expected outcome:**\n"+(self.outcome.value or "Not specified")
+                        ref,ch,_=await bot.create_support_ticket(interaction.user,self.reason.value,report)
+                        await interaction.followup.send("Thank you for completing the support request. Your ticket is ready: "+ch.mention,ephemeral=True)
+                    except (RuntimeError,discord.HTTPException) as exc:
+                        await interaction.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Unable to open ticket. Contact support staff.",ephemeral=True)
+            await i.response.send_modal(SupportRequest())
         button.callback=open_ticket
         view.add_item(button)
         return view
@@ -617,7 +628,7 @@ class Control(commands.Bot):
         ch=g.get_channel(cid) or await g.fetch_channel(cid)
         if not isinstance(ch,discord.TextChannel) or ch.guild.id!=g.id or not ch.category_id:raise RuntimeError("Support announcement channel must be inside a category.")
         config=self.settings.get("ticket_config",{})
-        e=discord.Embed(title=config.get("title") or "Dallas Police Department | Support Center",description=config.get("description") or "Need assistance or want to report a bug? Click **Open Support Ticket** below. A private channel will be created for you and authorized support staff.",color=int(config.get("color","d4af52"),16))
+        e=discord.Embed(title=config.get("title") or "Dallas Police Department | Support Center",description=config.get("description") or "Need assistance or want to report a bug? Click **Open Support Ticket** below. Please complete the support request format before submitting. This helps our team better understand and resolve your issue. A private channel will then be created for you and authorized support staff.",color=int(config.get("color","d4af52"),16))
         e.set_footer(text="HTRP | DPD Support Services • Ticket panel")
         async for msg in ch.history(limit=None):
             if msg.author.id==self.user.id and any(x.footer.text=="HTRP | DPD Support Services • Ticket panel" for x in msg.embeds):
