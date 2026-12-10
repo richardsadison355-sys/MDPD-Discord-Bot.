@@ -241,7 +241,7 @@ class Control(commands.Bot):
         try:
             if not getattr(self,"ticket_release_announced",False):
                 channels=await self.guild().fetch_channels()
-                matches=[c for c in channels if isinstance(c,discord.TextChannel) and re.sub(r"[^a-z]","",c.name.lower()) in ("botupdate","botupdates")]
+                matches=[c for c in channels if isinstance(c,discord.TextChannel) and c.id==1579030847477121064]
                 if len(matches)!=1:
                     LOG.warning("Ticket release announcement skipped: found %s matching bot update channels",len(matches))
                 else:
