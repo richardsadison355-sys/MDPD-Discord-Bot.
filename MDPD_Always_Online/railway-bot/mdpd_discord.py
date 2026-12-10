@@ -280,7 +280,7 @@ class Control(commands.Bot):
                             found=True
                             break
                     if not found:
-                        e=discord.Embed(title="Welcome to Dallas Police Department!",description="Welcome to HTRP | Dallas Police Department Official Server, "+member.mention+"! We are glad to have you here.\n\n*This is a test welcome message.*",color=0xFF69B4)
+                        e=discord.Embed(title="Welcome to Dallas Police Department!",description="Welcome to HTRP | Dallas Police Department Official Server, "+member.mention+"! We are glad to have you here.\n\n*This is a test welcome message.*",color=0xD4AF37)
                         e.set_thumbnail(url=DPD_DM_BADGE)
                         e.set_image(url=DPD_DM_BANNER)
                         e.set_footer(text=marker)
