@@ -34,12 +34,12 @@ CHANNELS={
 "Command":[("command-chat",5,5),("personnel-administration",5,5),("executive-command",6,6),("chief-office",7,7)]}
 COMMANDS=[("setup","Admin","Create department channels using existing roles"),("mdpd-setup","Admin","Alias for setup"),("mdpd-status","Admin","Test portal authentication"),("mdpd-sync","Admin","Verify linked personnel roles"),("dashboard","Admin","Open the control center with a private login code"),("mdpd-link","Personnel","Generate a private portal linking code"),("mdpd-rank","Personnel","View your linked rank"),("website","Everyone","Open the personnel portal"),("mdpd-portal","Everyone","Open the personnel portal"),("help","Everyone","Show command directory"),("purge","Manage Messages","Remove up to 100 recent messages, excluding pinned messages"),("ticket","Everyone","Open a private numbered support ticket"),("ban","Ban Members","Ban a member"),("kick","Kick Members","Kick a member"),("timeout","Moderate Members","Set or clear a timeout"),("role","Captain+ or Administrator","Assign an existing role"),("unrole","Captain+ or Administrator","Remove an existing role"),("say","Captain+ or Administrator","Send a message or colored embed"),("access-level","Personnel","Check website access level"),("dm","Captain+ or Administrator","Send a branded direct message to a member"),("strike","Captain+","Issue a website strike and privately notify the member"),("remove-strike","Commander+","Remove one website strike and privately notify the member"),("announcement","Captain+","Publish an official announcement to the personnel website")]
 SETTINGS_PATH=Path(os.getenv("BOT_SETTINGS_PATH","/tmp/mdpd-settings.json"))
-def defaults():return {"enabled":True,"interval":60,"presence":"Powered by ACRP"}
+def defaults():return {"enabled":True,"interval":60,"presence":"FiveM (DPD)"}
 def load_settings():
     try:
         d=json.loads(SETTINGS_PATH.read_text())
         if type(d["enabled"]) is bool and type(d["interval"]) is int and 30<=d["interval"]<=900 and isinstance(d["presence"],str) and 1<=len(d["presence"])<=80:
-            if d["presence"].casefold() in ("mdpd | atlantic coast rp","powered by kite.onl"):d["presence"]="Powered by ACRP"
+            if d["presence"].casefold() in ("mdpd | atlantic coast rp","powered by kite.onl","powered by acrp"):d["presence"]="FiveM (DPD)"
             return d
     except (OSError,ValueError,KeyError,TypeError):pass
     return defaults()
@@ -219,7 +219,7 @@ class Control(commands.Bot):
         global BRAND_LOGO
         if self.user and self.user.avatar:
             BRAND_LOGO=str(self.user.avatar.with_size(256).with_format("png"))
-        await self.change_presence(activity=discord.CustomActivity(name=self.settings["presence"]))
+        await self.change_presence(activity=discord.Game(name=self.settings["presence"]))
         LOG.info("Discord connected")
         try:
             roles=await self.guild().fetch_roles()
@@ -494,7 +494,7 @@ class Control(commands.Bot):
                 interval=int(d.get("interval","0"));presence=str(d.get("presence","")).strip()
                 if not 30<=interval<=900 or not 1<=len(presence)<=80 or d.get("enabled") not in ("yes","no"):raise RuntimeError("Invalid settings")
                 new={**self.settings,"enabled":d["enabled"]=="yes","interval":interval,"presence":presence};save_settings(new);self.settings=new
-                self.periodic.change_interval(seconds=interval);await self.change_presence(activity=discord.CustomActivity(name=presence));message="Settings saved."
+                self.periodic.change_interval(seconds=interval);await self.change_presence(activity=discord.Game(name=presence));message="Settings saved."
             elif action=="test":message=f"Portal connected. {len(await self.snapshot())} linked personnel."
             elif action=="sync":message=await self.sync()
             elif action=="setup":message=await self.setup()
