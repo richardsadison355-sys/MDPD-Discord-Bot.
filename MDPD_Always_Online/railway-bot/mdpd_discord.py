@@ -541,8 +541,16 @@ class Control(commands.Bot):
         g=self.guild()
         if not isinstance(member,discord.Member) or member.guild.id!=g.id or member.bot or member.pending:
             raise RuntimeError("Complete server membership before creating a ticket.")
-        if not 1<=len(subject.strip())<=120 or not 1<=len(details.strip())<=1800 or category not in ("General support","Technical issue","Personnel assistance","Report an issue"):
-            raise RuntimeError("Invalid ticket fields.")
+        subject=subject.strip()
+        details=details.strip()
+        if not subject:raise RuntimeError("Enter a ticket subject.")
+        if len(subject)>120:raise RuntimeError("Ticket subject must be 120 characters or fewer.")
+        if not details:raise RuntimeError("Enter the ticket details.")
+        if len(details)>3000:raise RuntimeError("Ticket details must be 3,000 characters or fewer.")
+        categories=("General support","Technical issue","Personnel assistance","Report an issue","Bug report")
+        category_key=str(category or "General support").strip().casefold()
+        category=next((c for c in categories if c.casefold()==category_key),None)
+        if category is None:raise RuntimeError("Select a valid ticket category: "+", ".join(categories)+".")
         if not g.me:
             raise RuntimeError("The bot is not ready.")
         async with self.ticket_lock:
@@ -670,7 +678,7 @@ class Control(commands.Bot):
                 def options(items,key,default):
                     return "<option value=''>"+default+"</option>"+"".join("<option value='"+str(x.id)+"'"+(" selected" if str(x.id)==config.get(key) else "")+">"+escape(x.name)+"</option>" for x in items)
                 configuration+="<details class='card ticket-disclosure' id='ticket-configuration'><summary>Ticket Configuration</summary><p>Ticket Destination Center: select an existing staff-only channel for all new tickets. No new channels are created.</p><form method='post' action='/tools'>"+csrf+"<label>Ticket destination channel<select name='destination' required>"+options([x for x in channels if isinstance(x,discord.TextChannel) and x.permissions_for(m).view_channel],"destination","Select a staff-only channel")+"</select></label><label>Support staff role<select name='role'>"+options([x for x in roles if not x.is_default() and not x.managed and not x.name.startswith(PREFIX)],"role","Environment default / administrators")+"</select></label><label>Embed color<input name='color' type='color' value='#"+escape(config.get("color","d4af52"),quote=True)+"'></label><button class='primary' name='action' value='ticket-config'>Save ticket configuration</button></form><p class='muted'>Settings reset on a new container unless persistent storage is attached. Notification embeds omit private ticket details.</p></details>"
-            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request is sent to the configured staff-only ticket destination. No individual channel is created.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='1800' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
+            return response("<h1>Support Tickets</h1><section class='card'><h2>Website Help Desk</h2><p>For website support or to track an existing website ticket, use the departmental help desk.</p><a class='btn primary' href='"+PORTAL+"/api/mdpd-contact'>Open website help desk</a></section><section class='card'><h2>Discord support channel</h2><p>Each request is sent to the configured staff-only ticket destination. No individual channel is created.</p><details class='ticket-disclosure'><summary>Create Ticket</summary><form method='post' action='/tools'>"+csrf+"<label>Category<select name='category'><option>General support</option><option>Technical issue</option><option>Personnel assistance</option><option>Report an issue</option><option>Bug report</option></select></label><label>Subject<input name='subject' maxlength='120' required></label><label>Details<textarea name='details' maxlength='3000' required></textarea></label><button class='primary' name='action' value='ticket'>Send ticket</button></form></details></section>"+configuration)
         if tab!="commands" or not admin:return response("<h1>Administrator access required</h1>",403)
         editing=request.query.get("edit","")
         spec=self.custom.get(editing,{})
@@ -918,7 +926,7 @@ class Control(commands.Bot):
             except (RuntimeError,discord.HTTPException) as exc:
                 await i.followup.send(str(exc) if isinstance(exc,RuntimeError) else "Discord rejected or interrupted the purge; check permissions and channel history.",ephemeral=True)
         @self.tree.command(name="ticket",description="Open a numbered private support channel",guild=self.ref)
-        @app_commands.choices(category=[app_commands.Choice(name=c,value=c) for c in ("General support","Technical issue","Personnel assistance","Report an issue")])
+        @app_commands.choices(category=[app_commands.Choice(name=c,value=c) for c in ("General support","Technical issue","Personnel assistance","Report an issue","Bug report")])
         async def ticket_cmd(i:discord.Interaction,subject:str,details:str,category:str="General support"):
             await i.response.defer(ephemeral=True,thinking=True)
             try:
